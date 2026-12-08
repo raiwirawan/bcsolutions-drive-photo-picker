@@ -372,7 +372,7 @@
 /* 9. Mobile Responsive Dock for Wedding */
 @media (max-width: 600px) {
   .st-app.st-client--wedding {
-    padding-bottom: 140px;
+    padding-bottom: calc(176px + env(safe-area-inset-bottom, 0px));
   }
   .st-client--wedding .st-bottom-bar {
     bottom: 12px;

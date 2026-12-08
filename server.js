@@ -22,10 +22,13 @@ import {
   ensureStorageReady,
   getGalleries,
   saveGalleries,
+  saveSingleGallery,
+  deleteGalleryById,
   getSettings,
   saveSettings,
   getFilesCache,
   saveFilesCache,
+  saveSingleFolderCache,
   isFirebaseReady,
   getStorageStatus,
   exportAllData,
@@ -50,6 +53,50 @@ const PUBLIC_DIR = [
 
 // In-memory memory-lock for thumbnail fetching to prevent stampedes
 const thumbnailLocks = new Map();
+
+// In-memory rate limiting buckets
+const authFailRateMap = new Map();
+const resolveRateMap = new Map();
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(map, key, maxHits, windowMs) {
+  const now = Date.now();
+  if (map.size > 2000) {
+    for (const [k, v] of map.entries()) {
+      if (now - v.start > windowMs) map.delete(k);
+    }
+  }
+  const entry = map.get(key);
+  if (!entry || now - entry.start > windowMs) {
+    return { allowed: true, count: 0 };
+  }
+  return { allowed: entry.count < maxHits, count: entry.count };
+}
+
+function recordRateHit(map, key, windowMs) {
+  const now = Date.now();
+  const entry = map.get(key);
+  if (!entry || now - entry.start > windowMs) {
+    map.set(key, { count: 1, start: now });
+  } else {
+    entry.count++;
+  }
+}
+
+function safeCompare(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 // Allowed thumbnail widths
 const ALLOWED_WIDTHS = [200, 400, 800, 1600];
@@ -129,7 +176,7 @@ function makeDemoVideo(i, folderId) {
   };
 }
 
-// Multi-tier thumbnail URL builder exactly matching bcsolutions
+// Multi-tier thumbnail URL builder
 function buildThumbUrls(fileId, thumbLink = '', folderId = '') {
   if (String(fileId).startsWith('demo')) {
     const link = thumbLink || '';
@@ -153,7 +200,7 @@ function buildThumbUrls(fileId, thumbLink = '', folderId = '') {
       const sep = thumbLink.includes('?') ? '&' : '?';
       cdn400 = `${thumbLink}${sep}sz=w400`;
       cdn1600 = `${thumbLink}${sep}sz=w1600`;
-    } else {
+    } else if (!thumbLink.includes('drive-storage')) {
       const base = thumbLink.replace(/=[sw]\d+.*$/, '');
       cdn400 = `${base}=s400`;
       cdn1600 = `${base}=s1600`;
@@ -165,44 +212,38 @@ function buildThumbUrls(fileId, thumbLink = '', folderId = '') {
   const lh3_400 = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w400`;
   const lh3_1600 = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w1600`;
 
-  // Candidates for w=400
-  const c400 = [];
+  // Candidates for w=400: backend proxy first (prevents ORB & CORS blocks in browser)
+  const c400 = [proxy400];
   if (cdn400) c400.push(cdn400);
-  c400.push(proxy400);
-  c400.push(driveThumb400);
   c400.push(lh3_400);
+  c400.push(driveThumb400);
   const candidates400 = [...new Set(c400.filter(Boolean))];
 
-  // Candidates for w=1600
-  const c1600 = [];
+  // Candidates for w=1600: backend proxy first
+  const c1600 = [proxy1600];
   if (cdn1600) c1600.push(cdn1600);
-  c1600.push(proxy1600);
-  c1600.push(driveThumb1600);
   c1600.push(lh3_1600);
+  c1600.push(driveThumb1600);
   const candidates1600 = [...new Set(c1600.filter(Boolean))];
 
-  const primary400 = candidates400[0] || proxy400;
-  const fallbacks400 = candidates400.slice(1);
-  const primary1600 = candidates1600[0] || proxy1600;
-  const fallbacks1600 = candidates1600.slice(1);
-
   return {
-    src: primary400,
-    srcLg: primary1600,
-    fallbackSrc: fallbacks400[0] || driveThumb400,
-    fallbackSrcLg: fallbacks1600[0] || driveThumb1600,
-    fallbacks: fallbacks400,
-    fallbacksLg: fallbacks1600
+    src: proxy400,
+    srcLg: proxy1600,
+    fallbackSrc: candidates400[1] || lh3_400,
+    fallbackSrcLg: candidates1600[1] || lh3_1600,
+    fallbacks: candidates400.slice(1),
+    fallbacksLg: candidates1600.slice(1)
   };
 }
 
 // Format client photo/video item
-function formatClientPhotoItem(p, folderId) {
+function formatClientPhotoItem(p, folderId, isMissing = false) {
   const isVideo = p.media_type === 'video' || (p.mime && p.mime.startsWith('video/')) || /\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(p.name || '');
   const thumbUrls = buildThumbUrls(p.id, p.thumb_link || '', folderId);
   return {
     id: p.id,
     name: p.name,
+    fileMissing: Boolean(isMissing || p.fileMissing),
     mime: p.mime || (isVideo ? 'video/mp4' : 'image/jpeg'),
     mediaType: isVideo ? 'video' : 'photo',
     durationMs: p.duration_ms || null,
@@ -301,8 +342,15 @@ async function syncFolder(folderId) {
       const errBody = await resp.json().catch(() => ({}));
       const reason = errBody?.error?.errors?.[0]?.reason || errBody?.error?.status || `HTTP ${resp.status}`;
       const msg = errBody?.error?.message || `Gagal memuat file dari Google Drive (${reason})`;
-      const err = new Error(msg);
-      err.status = 503;
+      const isNotFound = resp.status === 404 || reason === 'notFound' || /not\s*found/i.test(msg);
+      const isForbidden = resp.status === 403 && (/permission|forbidden|cannot.*read/i.test(msg) || reason === 'insufficientFilePermissions' || reason === 'forbidden');
+      const err = new Error(
+        isNotFound
+          ? 'Folder Google Drive untuk sesi foto ini telah terhapus atau tidak lagi tersedia di Google Drive.'
+          : (isForbidden ? 'Folder Google Drive bersifat privat. Pastikan akses folder diatur ke "Siapa saja yang memiliki link".' : msg)
+      );
+      err.status = isNotFound ? 410 : (isForbidden ? 403 : 503);
+      err.code = isNotFound ? 'folder_deleted' : (isForbidden ? 'folder_private' : 'drive_error');
       throw err;
     }
 
@@ -340,22 +388,60 @@ async function syncFolder(folderId) {
     synced_at: syncTime
   }));
 
-  cache[folderId] = {
+  // Anti-cache-wipe protection: If Google Drive returns 0 files, check if folder still exists or is trashed
+  if (formattedFiles.length === 0 && cache[folderId] && Array.isArray(cache[folderId].files) && cache[folderId].files.length > 0) {
+    if (GOOGLE_API_KEY && !folderId.startsWith('demo')) {
+      try {
+        const chkUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,name,trashed&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
+        const chkResp = await fetch(chkUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        if (chkResp.status === 404) {
+          const err = new Error('Folder Google Drive untuk sesi foto ini telah terhapus atau tidak lagi tersedia di Google Drive.');
+          err.status = 410;
+          err.code = 'folder_deleted';
+          throw err;
+        }
+        if (chkResp.status === 403) {
+          const err = new Error('Folder Google Drive bersifat privat. Ubah akses folder ke "Siapa saja yang memiliki link".');
+          err.status = 403;
+          err.code = 'folder_private';
+          throw err;
+        }
+        if (chkResp.ok) {
+          const chkBody = await chkResp.json();
+          if (chkBody.trashed) {
+            const err = new Error('Folder Google Drive untuk sesi foto ini telah terhapus atau berada di tempat sampah.');
+            err.status = 410;
+            err.code = 'folder_deleted';
+            throw err;
+          }
+        }
+      } catch (chkErr) {
+        if (chkErr.code === 'folder_deleted' || chkErr.code === 'folder_private') throw chkErr;
+      }
+    }
+    console.warn(`[Drive Sync] Google Drive returned 0 files for ${folderId}. Retaining ${cache[folderId].files.length} existing cached files.`);
+    return sortFilesByName(cache[folderId].files);
+  }
+
+  const folderCacheEntry = {
     time: Date.now(),
     synced_at: syncTime,
     count: formattedFiles.length,
     files: formattedFiles
   };
-  saveFilesCache(cache);
+  await saveSingleFolderCache(folderId, folderCacheEntry);
 
   // Update selected_meta in any gallery using this folder
   const galleries = getGalleries();
-  let galleriesUpdated = false;
   for (const g of galleries) {
-    if (g.source_folder_id === folderId && Array.isArray(g.selected_ids) && g.selected_ids.length > 0) {
+    let sIds = Array.isArray(g.selected_ids) ? g.selected_ids : [];
+    if (typeof sIds === 'string') {
+      try { sIds = JSON.parse(sIds); } catch { sIds = []; }
+    }
+    if (g.source_folder_id === folderId && sIds.length > 0) {
       const meta = g.selected_meta || {};
       let changed = false;
-      for (const sid of g.selected_ids) {
+      for (const sid of sIds) {
         const found = formattedFiles.find(f => f.id === sid);
         if (found && meta[sid] !== found.name) {
           meta[sid] = found.name;
@@ -364,13 +450,11 @@ async function syncFolder(folderId) {
       }
       if (changed || !g.selected_meta) {
         g.selected_meta = meta;
-        g.selected_count = g.selected_ids.length;
-        galleriesUpdated = true;
+        g.selected_ids = sIds;
+        g.selected_count = sIds.length;
+        await saveSingleGallery(g);
       }
     }
-  }
-  if (galleriesUpdated) {
-    await saveGalleries(galleries);
   }
 
   return formattedFiles;
@@ -381,40 +465,78 @@ async function getFileIndex(folderId, forceRefresh = false) {
   const cache = getFilesCache();
   const entry = cache[folderId];
 
-  if (!forceRefresh && entry && Array.isArray(entry.files)) {
-    // If older than 5 minutes, trigger background sync without blocking
+  if (!forceRefresh && entry && entry.folderDeleted && (Date.now() - (entry.time || 0) < 60 * 1000)) {
+    const err = new Error('Folder Google Drive untuk sesi foto ini telah terhapus atau tidak lagi tersedia di Google Drive.');
+    err.status = 410;
+    err.code = 'folder_deleted';
+    throw err;
+  }
+
+  if (!forceRefresh && entry && Array.isArray(entry.files) && entry.files.length > 0) {
     if (Date.now() - (entry.time || 0) > 5 * 60 * 1000) {
-      syncFolder(folderId).catch(err => console.error('[Background Sync Err]', err.message));
+      syncFolder(folderId).catch(err => {
+        if (err.code === 'folder_deleted') {
+          saveSingleFolderCache(folderId, { time: Date.now(), folderDeleted: true, count: 0, files: [] }).catch(() => {});
+        } else {
+          console.error('[Background Sync Err]', err.message);
+        }
+      });
     }
     return sortFilesByName(entry.files);
   }
 
-  const freshFiles = await syncFolder(folderId);
-  return sortFilesByName(freshFiles);
+  try {
+    const freshFiles = await syncFolder(folderId);
+    return sortFilesByName(freshFiles);
+  } catch (err) {
+    if (err.code === 'folder_deleted' || err.status === 410) {
+      await saveSingleFolderCache(folderId, { time: Date.now(), folderDeleted: true, count: 0, files: [] });
+      throw err;
+    }
+    if (err.code === 'folder_private' || err.status === 403) {
+      throw err;
+    }
+    if (entry && Array.isArray(entry.files) && entry.files.length > 0) {
+      console.warn(`[Drive Sync Error] Fallback to existing cached files for ${folderId}: ${err.message}`);
+      return sortFilesByName(entry.files);
+    }
+    throw err;
+  }
 }
 
-// Prefetch thumbnails into cache
+// Prefetch thumbnails into cache (bounded concurrency)
 async function prefetchThumbs(folderId, count = 48) {
   try {
     const files = await getFileIndex(folderId);
-    const toWarm = files.slice(0, count);
-    let warmed = 0;
+    const toWarm = files.slice(0, count).filter(f => f.id && !f.id.startsWith('demo'));
+    const pending = [];
     for (const f of toWarm) {
-      if (!f.id || f.id.startsWith('demo')) continue;
       const cached = getCachedThumbPath(f.id, 400);
       if (fs.existsSync(cached) && fs.statSync(cached).size > 100) continue;
-      // Fetch in background
-      fetchImageTier(f.id, 400, f.thumb_link).then(buf => {
-        if (buf) {
-          try { fs.writeFileSync(cached, buf); } catch {}
-        }
-      }).catch(() => {});
-      warmed++;
+      pending.push({ file: f, cached });
     }
+
+    if (pending.length > 0) {
+      let idx = 0;
+      const runWorker = async () => {
+        while (idx < pending.length) {
+          const item = pending[idx++];
+          try {
+            const buf = await fetchImageTier(item.file.id, 400, item.file.thumb_link);
+            if (Buffer.isBuffer(buf)) {
+              fs.writeFileSync(item.cached, buf);
+            }
+          } catch {}
+        }
+      };
+      const workers = Array.from({ length: Math.min(4, pending.length) }, () => runWorker());
+      Promise.all(workers).catch(() => {});
+    }
+
     return {
       ok: true,
-      prefetchCount: warmed,
-      cached: warmed,
+      prefetchCount: pending.length,
+      cached: Math.max(0, toWarm.length - pending.length),
       total: files.length,
       remaining: Math.max(0, files.length - count)
     };
@@ -458,19 +580,31 @@ async function resolveDriveFolder(input) {
     };
   }
 
-  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,name,mimeType&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
+  const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,name,mimeType,trashed&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
   const resp = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }
   });
 
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({}));
-    const err = new Error(body?.error?.message || 'Gagal menghubungi Google Drive API');
+    const rawMsg = body?.error?.message || '';
+    let friendly = 'Gagal mengakses folder Google Drive. Pastikan folder publik dan dapat diakses.';
+    if (resp.status === 404 || /not found/i.test(rawMsg)) {
+      friendly = 'Folder Google Drive tidak ditemukan. Pastikan link/ID sudah benar dan tidak di tempat sampah.';
+    } else if (resp.status === 403 || /permission/i.test(rawMsg)) {
+      friendly = 'Folder Google Drive bersifat privat. Ubah akses folder ke "Siapa saja yang memiliki link" (Public).';
+    }
+    const err = new Error(friendly);
     err.status = resp.status;
     throw err;
   }
 
   const body = await resp.json();
+  if (body.trashed) {
+    const err = new Error('Folder Google Drive ini berada di tempat sampah (telah dihapus)');
+    err.status = 410;
+    throw err;
+  }
   if (body.mimeType !== 'application/vnd.google-apps.folder') {
     const err = new Error('ID tersebut bukan sebuah folder Google Drive');
     err.status = 400;
@@ -496,7 +630,23 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
     try { selectedIds = JSON.parse(selectedIds); } catch { selectedIds = []; }
   }
 
-  const files = await getFileIndex(g.source_folder_id, forceRefresh);
+  let files = [];
+  let folderDeleted = false;
+  let folderPrivate = false;
+  let syncedOk = false;
+  try {
+    files = await getFileIndex(g.source_folder_id, forceRefresh);
+    syncedOk = true;
+  } catch (err) {
+    if (err.code === 'folder_deleted' || err.status === 410) {
+      folderDeleted = true;
+    } else if (err.code === 'folder_private' || err.status === 403) {
+      folderPrivate = true;
+    } else {
+      throw err;
+    }
+  }
+
   const fileMap = new Map();
   for (const f of files) {
     fileMap.set(f.id, f);
@@ -531,6 +681,7 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
 
     let name = meta[sid] && meta[sid] !== sid ? meta[sid] : null;
     const dbFile = fileMap.get(sid);
+    const fileMissing = Boolean(syncedOk && !folderDeleted && !folderPrivate && !dbFile);
     if (!name && dbFile && dbFile.name && dbFile.name !== sid) {
       name = dbFile.name;
       meta[sid] = name;
@@ -546,8 +697,9 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
 
     selectedPhotos.push({
       id: sid,
-      name,
+      name: name || (fileMissing ? '(berkas telah dihapus dari Drive)' : null),
       nameMissing,
+      fileMissing,
       mime: dbFile?.mime || (isVideo ? 'video/mp4' : 'image/jpeg'),
       mediaType: isVideo ? 'video' : 'photo',
       durationMs: dbFile?.duration_ms || null,
@@ -557,13 +709,9 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
   }
 
   if (metaUpdated) {
-    const galleries = getGalleries();
-    const target = galleries.find(x => x.id === g.id);
-    if (target) {
-      target.selected_meta = meta;
-      target.selected_count = selectedIds.length;
-      await saveGalleries(galleries);
-    }
+    g.selected_meta = meta;
+    g.selected_count = selectedIds.length;
+    await saveSingleGallery(g);
   }
 
   const cache = getFilesCache();
@@ -572,6 +720,7 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
   const category = g.category === 'wedding' ? 'wedding' : 'studio';
   const clientPath = `/${category}/client?k=${encodeURIComponent(g.token)}`;
 
+  const missingFileCount = selectedPhotos.filter(p => p.fileMissing).length;
   return {
     id: Number(g.id),
     category,
@@ -580,7 +729,10 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
     maxSelect: category === 'wedding' ? 0 : Number(g.max_select || 0),
     note: g.note || '',
     syncedAt,
+    folderDeleted,
+    folderPrivate,
     missingNameCount: missingCount,
+    missingFileCount,
     photos: sortFilesByName(selectedPhotos),
     link: baseUrl ? `${baseUrl}${clientPath}` : clientPath
   };
@@ -592,6 +744,15 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
 function getCachedThumbPath(fileId, w) {
   const hash = crypto.createHash('md5').update(`${fileId}_${w}`).digest('hex');
   return path.join(CACHE_DIR, `${hash}.jpg`);
+}
+
+function detectImageMime(buffer) {
+  if (!buffer || buffer.length < 4) return 'image/jpeg';
+  if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) return 'image/jpeg';
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) return 'image/png';
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buffer.toString('ascii', 0, 3) === 'GIF') return 'image/gif';
+  return 'image/jpeg';
 }
 
 async function fetchImageTier(fileId, w, dbThumbLink = '') {
@@ -616,8 +777,8 @@ async function fetchImageTier(fileId, w, dbThumbLink = '') {
     return null;
   };
 
-  // Tier 1: dbThumbLink with =s{w}
-  if (dbThumbLink) {
+  // Tier 1: dbThumbLink with =s{w} (skip ephemeral drive-storage URLs)
+  if (dbThumbLink && !dbThumbLink.includes('drive-storage')) {
     let tUrl = dbThumbLink;
     if (tUrl.includes('drive.google.com/thumbnail')) {
       const sep = tUrl.includes('?') ? '&' : '?';
@@ -634,16 +795,22 @@ async function fetchImageTier(fileId, w, dbThumbLink = '') {
   let buf = await tryFetch(driveThumbUrl);
   if (buf) return buf;
 
+  let isMissingFromDrive = false;
+
   // Tier 3: Drive files.get to refresh thumbnailLink if API Key is present
   if (GOOGLE_API_KEY) {
     try {
-      const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,thumbnailLink&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
+      const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,thumbnailLink,trashed&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
       const metaResp = await fetch(metaUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0' }
       });
-      if (metaResp.ok) {
+      if (metaResp.status === 404) {
+        isMissingFromDrive = true;
+      } else if (metaResp.ok) {
         const metaBody = await metaResp.json();
-        if (metaBody.thumbnailLink) {
+        if (metaBody.trashed) {
+          isMissingFromDrive = true;
+        } else if (metaBody.thumbnailLink) {
           const freshBase = metaBody.thumbnailLink.replace(/=s\d+.*$/, '');
           const freshBuf = await tryFetch(`${freshBase}=s${allowedWidth}`);
           if (freshBuf) return freshBuf;
@@ -653,10 +820,32 @@ async function fetchImageTier(fileId, w, dbThumbLink = '') {
   }
 
   // Tier 4: LH3 fallback
-  const lh3Url = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w${allowedWidth}`;
-  buf = await tryFetch(lh3Url);
-  if (buf) return buf;
+  if (!isMissingFromDrive) {
+    const lh3Url = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w${allowedWidth}`;
+    buf = await tryFetch(lh3Url);
+    if (buf) return buf;
+  }
 
+  // Tier 5: Direct media download if API Key is available
+  if (GOOGLE_API_KEY && !isMissingFromDrive) {
+    try {
+      const mediaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 6000);
+      const mediaResp = await fetch(mediaUrl, { signal: controller.signal, headers: { 'User-Agent': 'Mozilla/5.0' } });
+      clearTimeout(timeout);
+      if (mediaResp.status === 404) {
+        isMissingFromDrive = true;
+      } else if (mediaResp.ok) {
+        buf = Buffer.from(await mediaResp.arrayBuffer());
+        if (isValidImageBytes(buf) && buf.length > 100) return buf;
+      }
+    } catch {}
+  }
+
+  if (isMissingFromDrive) {
+    return { isDeleted: true };
+  }
   return null;
 }
 
@@ -664,61 +853,84 @@ async function handleThumbRequest(req, res, url) {
   const fileId = url.searchParams.get('id') || url.searchParams.get('studio_thumb');
   const rawW = url.searchParams.get('w') || '400';
   const w = snapWidth(rawW);
+  const isForceReload = url.searchParams.has('force') || url.searchParams.has('_t');
+  const isHead = req.method.toUpperCase() === 'HEAD';
 
   if (!fileId || !/^[A-Za-z0-9_-]{5,}$/.test(fileId)) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end('Invalid file ID');
+    return res.end(isHead ? undefined : 'Invalid file ID');
   }
 
   const cachedPath = getCachedThumbPath(fileId, w);
   const etag = `"${crypto.createHash('md5').update(`${fileId}_${w}`).digest('hex')}"`;
+  const edgeCacheControl = 'public, max-age=2592000, s-maxage=2592000, stale-while-revalidate=86400, immutable';
 
   // Check 304 Not Modified
-  if (req.headers['if-none-match'] === etag && fs.existsSync(cachedPath)) {
+  if (!isForceReload && req.headers['if-none-match'] === etag && fs.existsSync(cachedPath)) {
     res.writeHead(304, {
       'ETag': etag,
-      'Cache-Control': 'public, max-age=2592000, immutable'
+      'Cache-Control': edgeCacheControl
     });
     return res.end();
   }
 
   // Check local cache
-  if (fs.existsSync(cachedPath)) {
+  if (!isForceReload && fs.existsSync(cachedPath)) {
     try {
       const stat = fs.statSync(cachedPath);
       if (stat.size > 100) {
-        const stream = fs.createReadStream(cachedPath);
         res.writeHead(200, {
           'Content-Type': 'image/jpeg',
           'Content-Length': stat.size,
           'ETag': etag,
-          'Cache-Control': 'public, max-age=2592000, immutable'
+          'Cache-Control': edgeCacheControl
+        });
+        if (isHead) return res.end();
+        const stream = fs.createReadStream(cachedPath);
+        stream.on('error', () => {
+          if (!res.headersSent) res.writeHead(404);
+          res.end();
         });
         return stream.pipe(res);
       }
     } catch {}
   }
 
+  const sendThumbResult = (result) => {
+    if (result && result.isDeleted) {
+      res.writeHead(410, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Studio-File-Status': 'deleted',
+        'Cache-Control': 'public, max-age=3600, s-maxage=3600'
+      });
+      return res.end(isHead ? undefined : 'File telah terhapus atau tidak tersedia lagi di Google Drive');
+    }
+
+    if (Buffer.isBuffer(result)) {
+      const mime = detectImageMime(result);
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Length': result.length,
+        'ETag': etag,
+        'Cache-Control': edgeCacheControl
+      });
+      return res.end(isHead ? undefined : result);
+    }
+    return false;
+  };
+
   // Check if someone else is already fetching this image
   const lockKey = `${fileId}_${w}`;
   if (thumbnailLocks.has(lockKey)) {
     try {
-      const buffer = await thumbnailLocks.get(lockKey);
-      if (buffer) {
-        res.writeHead(200, {
-          'Content-Type': 'image/jpeg',
-          'Content-Length': buffer.length,
-          'ETag': etag,
-          'Cache-Control': 'public, max-age=2592000, immutable'
-        });
-        return res.end(buffer);
-      }
+      const sharedResult = await thumbnailLocks.get(lockKey);
+      const handled = sendThumbResult(sharedResult);
+      if (handled !== false) return;
     } catch {}
   }
 
   // Fetch image
   const fetchPromise = (async () => {
-    // Check if we have thumb_link in cache
     let dbThumb = '';
     const folderId = url.searchParams.get('f');
     if (folderId) {
@@ -734,32 +946,27 @@ async function handleThumbRequest(req, res, url) {
 
   thumbnailLocks.set(lockKey, fetchPromise);
   try {
-    const buffer = await fetchPromise;
+    const result = await fetchPromise;
     thumbnailLocks.delete(lockKey);
 
-    if (buffer) {
+    if (Buffer.isBuffer(result)) {
       try {
-        fs.writeFileSync(cachedPath, buffer);
+        fs.writeFileSync(cachedPath, result);
       } catch {}
-      res.writeHead(200, {
-        'Content-Type': 'image/jpeg',
-        'Content-Length': buffer.length,
-        'ETag': etag,
-        'Cache-Control': 'public, max-age=2592000, immutable'
-      });
-      return res.end(buffer);
     }
+
+    const handled = sendThumbResult(result);
+    if (handled !== false) return;
   } catch {
     thumbnailLocks.delete(lockKey);
   }
 
-  // If failed, redirect to official Google Drive thumbnail endpoint
-  const redirectUrl = `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${w}`;
-  res.writeHead(302, {
-    'Location': redirectUrl,
+  // Fallback: 404 rather than 302 to prevent ORB blocking in Chrome/Safari
+  res.writeHead(404, {
+    'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0'
   });
-  return res.end();
+  return res.end(isHead ? undefined : 'Image thumbnail unavailable');
 }
 
 // ==========================================
@@ -815,31 +1022,49 @@ async function readJsonBody(req) {
 }
 
 function verifyEditor(req, url) {
+  const ip = getClientIp(req);
+  const rl = checkRateLimit(authFailRateMap, ip, 10, 60000);
+  if (!rl.allowed) {
+    return {
+      ok: false,
+      status: 429,
+      code: 'rate_limited',
+      error: 'Terlalu banyak percobaan masuk yang gagal. Silakan tunggu 1 menit lalu coba lagi.'
+    };
+  }
+
   const authHeader = req.headers['authorization'];
   const bearerKey = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   const headerKey = req.headers['x-studio-key'] || bearerKey;
   const queryKey = url.searchParams.get('key') || url.searchParams.get('editor_key');
-  const passedKey = headerKey || queryKey;
+  const passedKey = (headerKey || queryKey || '').trim();
   const settings = getSettings();
-  const validKey = settings.editor_key || DEFAULT_EDITOR_KEY;
+  const validKey = (settings.editor_key || DEFAULT_EDITOR_KEY || '').trim();
 
-  if (passedKey && (passedKey === validKey || passedKey === 'admin')) {
-    return true;
+  if (passedKey && validKey && safeCompare(passedKey, validKey)) {
+    return { ok: true };
   }
-  return false;
+
+  recordRateHit(authFailRateMap, ip, 60000);
+  return {
+    ok: false,
+    status: 401,
+    code: 'unauthorized',
+    error: 'Kunci editor tidak valid atau sudah diganti.'
+  };
 }
 
 function verifyClient(req, url) {
   const headerToken = req.headers['x-studio-token'];
   const queryToken = url.searchParams.get('k') || url.searchParams.get('token');
-  const token = headerToken || queryToken;
+  const token = (headerToken || queryToken || '').trim();
 
   if (!token) {
     return { ok: false, error: 'Token tidak disertakan.', status: 401 };
   }
 
   const galleries = getGalleries();
-  const gallery = galleries.find(g => g.token === token);
+  const gallery = galleries.find(g => typeof g.token === 'string' && safeCompare(g.token, token));
   if (!gallery) {
     return { ok: false, error: 'Token galeri tidak valid atau galeri tidak ditemukan.', status: 401 };
   }
@@ -870,63 +1095,159 @@ export function getBaseUrl(req) {
     return process.env.BASE_URL.replace(/\/+$/, '');
   }
   const fwdProto = req.headers['x-forwarded-proto'];
-  const proto = (fwdProto ? fwdProto.split(',')[0].trim() : (req.socket?.encrypted ? 'https' : 'http'));
+  const rawProto = (fwdProto ? fwdProto.split(',')[0].trim() : (req.socket?.encrypted ? 'https' : 'http')).toLowerCase();
+  const proto = (rawProto === 'https' || rawProto === 'http') ? rawProto : 'http';
+
   const fwdHost = req.headers['x-forwarded-host'];
-  const host = (fwdHost ? fwdHost.split(',')[0].trim() : req.headers.host) || `localhost:${PORT}`;
-  return `${proto}://${host}`;
+  const rawHost = (fwdHost ? fwdHost.split(',')[0].trim() : req.headers.host) || `localhost:${PORT}`;
+  const validHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : (req.headers.host && /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(req.headers.host) ? req.headers.host : `localhost:${PORT}`);
+  return `${proto}://${validHost}`;
+}
+
+function setSecurityHeaders(req, res, baseUrl) {
+  const origin = req.headers.origin;
+  const configuredOrigin = process.env.APP_URL ? process.env.APP_URL.replace(/\/+$/, '') : '';
+  if (origin && (origin === baseUrl || (configuredOrigin && origin === configuredOrigin))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, X-Studio-Token, X-Studio-Key, X-WP-Nonce, X-HTTP-Method-Override');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://*.googleusercontent.com https://drive.google.com https://*.google.com; frame-src 'self' https://drive.google.com; connect-src 'self' https://*.googleusercontent.com https://drive.google.com https://*.google.com; object-src 'none'; base-uri 'self'"
+  );
 }
 
 export async function handleRequest(req, res) {
-  // Ensure storage exists (especially in Vercel serverless /tmp)
-  initStorage();
+  try {
+    // Ensure storage exists (especially in Vercel serverless /tmp)
+    initStorage();
 
-  // CORS & Security Headers
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-Studio-Token, X-Studio-Key, X-WP-Nonce, X-HTTP-Method-Override');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    const baseUrl = getBaseUrl(req);
+    setSecurityHeaders(req, res, baseUrl);
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    return res.end();
-  }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
 
-  // Parse URL & Method Tunneling
-  const baseUrl = getBaseUrl(req);
-  const url = new URL(req.url, baseUrl);
+    let url;
+    try {
+      url = new URL(req.url, baseUrl);
+    } catch {
+      return sendError(res, 400, 'invalid_url', 'Format URL permintaan tidak valid.');
+    }
 
-  let pathname = url.pathname;
-  if (url.searchParams.has('__path')) {
-    const sub = url.searchParams.get('__path').replace(/^\/+/, '');
-    pathname = sub ? '/' + sub : '/';
-  } else if (req.headers['x-matched-path'] && !req.headers['x-matched-path'].includes('index')) {
-    pathname = req.headers['x-matched-path'];
-  }
+    let pathname = url.pathname;
+    if (url.searchParams.has('__path')) {
+      const sub = url.searchParams.get('__path').replace(/^\/+/, '');
+      pathname = sub ? '/' + sub : '/';
+    } else if (req.headers['x-matched-path'] && !req.headers['x-matched-path'].includes('index')) {
+      pathname = req.headers['x-matched-path'];
+    }
 
-  let method = req.method.toUpperCase();
-  if (method === 'POST' && req.headers['x-http-method-override']) {
-    method = req.headers['x-http-method-override'].toUpperCase();
-  }
+    let method = req.method.toUpperCase();
+    if (method === 'POST' && req.headers['x-http-method-override']) {
+      method = req.headers['x-http-method-override'].toUpperCase();
+    }
 
-  // Standardize /api prefix
-  let apiPath = pathname;
-  if (apiPath.startsWith('/api')) {
-    apiPath = apiPath.slice(4);
-  }
-  if (!apiPath.startsWith('/')) {
-    apiPath = '/' + apiPath;
-  }
+    // ----------------------------------------------------
+    // 1. STATIC ASSETS & HTML PAGES (before API routing)
+    // ----------------------------------------------------
+    if ((method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api') && !url.searchParams.has('__path')) {
+      const pageParam = (url.searchParams.get('page') || '').toLowerCase();
+      let relativeAssetPath = null;
+      const cssIdx = pathname.indexOf('/css/');
+      const jsIdx = pathname.indexOf('/js/');
+      if (cssIdx !== -1) {
+        relativeAssetPath = pathname.slice(cssIdx + 1);
+      } else if (jsIdx !== -1) {
+        relativeAssetPath = pathname.slice(jsIdx + 1);
+      }
 
-  // Ensure storage is synced with cloud on cold starts (especially critical on Vercel)
-  await ensureStorageReady();
+      let filePath = '';
+      if (relativeAssetPath) {
+        filePath = path.join(PUBLIC_DIR, relativeAssetPath);
+      } else if (pathname === '/' || pathname === '/client' || pathname === '/studio/client' || pathname === '/wedding/client' || pageParam === 'client' || pageParam === 'wedding-client') {
+        filePath = path.join(PUBLIC_DIR, 'client.html');
+      } else if (pathname === '/editor' || pathname === '/studio/editor' || pathname === '/wedding/editor' || pageParam === 'editor' || pageParam === 'studio-editor' || pageParam === 'wedding-editor') {
+        filePath = path.join(PUBLIC_DIR, 'editor.html');
+      } else {
+        filePath = path.join(PUBLIC_DIR, pathname.replace(/^\/+/, ''));
+      }
 
-  // ----------------------------------------------------
-  // ROUTE: Thumbnail Proxy (/api/thumb or /thumb or ?studio_thumb=)
-  // ----------------------------------------------------
-  if (apiPath === '/thumb' || url.searchParams.has('studio_thumb')) {
-    return handleThumbRequest(req, res, url);
-  }
+      const publicRoot = path.resolve(PUBLIC_DIR);
+      const resolvedPath = path.resolve(filePath);
+      if ((resolvedPath === publicRoot || resolvedPath.startsWith(publicRoot + path.sep)) && fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+        const ext = path.extname(resolvedPath).toLowerCase();
+        const mimeTypes = {
+          '.html': 'text/html; charset=utf-8',
+          '.css': 'text/css; charset=utf-8',
+          '.js': 'application/javascript; charset=utf-8',
+          '.json': 'application/json; charset=utf-8',
+          '.svg': 'image/svg+xml',
+          '.png': 'image/png',
+          '.jpg': 'image/jpeg',
+          '.jpeg': 'image/jpeg',
+          '.gif': 'image/gif',
+          '.webp': 'image/webp',
+          '.ico': 'image/x-icon'
+        };
+        const contentType = mimeTypes[ext] || 'application/octet-stream';
+        const stat = fs.statSync(resolvedPath);
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': stat.size,
+          'Cache-Control': ext === '.html' ? 'no-cache, no-store, must-revalidate' : 'public, max-age=86400'
+        });
+        if (method === 'HEAD') return res.end();
+        const stream = fs.createReadStream(resolvedPath);
+        stream.on('error', () => {
+          if (!res.headersSent) res.writeHead(404);
+          res.end();
+        });
+        return stream.pipe(res);
+      }
+    }
+
+    // Standardize /api prefix
+    let apiPath = pathname;
+    if (apiPath.startsWith('/api')) {
+      apiPath = apiPath.slice(4);
+    }
+    if (!apiPath.startsWith('/')) {
+      apiPath = '/' + apiPath;
+    }
+
+    // Force fresh cloud read before mutations on serverless
+    const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+    await ensureStorageReady(IS_VERCEL && isMutating);
+
+    // ----------------------------------------------------
+    // HEALTH & DIAGNOSTICS PUBLIC ENDPOINT
+    // ----------------------------------------------------
+    if (apiPath === '/health') {
+      return sendJson(res, 200, {
+        status: 'ok',
+        appName: 'bcsolutions-drive-photo-picker',
+        nodeVersion: process.version,
+        isVercel: IS_VERCEL,
+        storage: getStorageStatus(),
+        timestamp: getCurrentTimestamp()
+      });
+    }
+
+    // ----------------------------------------------------
+    // ROUTE: Thumbnail Proxy (/api/thumb or /thumb or ?studio_thumb=)
+    // ----------------------------------------------------
+    if (apiPath === '/thumb' || url.searchParams.has('studio_thumb')) {
+      return handleThumbRequest(req, res, url);
+    }
 
   // ----------------------------------------------------
   // CLIENT API ROUTES
@@ -948,6 +1269,7 @@ export async function handleRequest(req, res) {
       maxSelect: category === 'wedding' ? 0 : Number(g.max_select || 0),
       status: g.status,
       selectedIds: ids,
+      selectedMeta: g.selected_meta || {},
       note: g.note || '',
       submittedAt: g.submitted_at || null,
       hasResult: Boolean(g.result_folder_id),
@@ -977,6 +1299,12 @@ export async function handleRequest(req, res) {
       res.setHeader('ETag', etag);
       return sendJson(res, 200, formatted);
     } catch (err) {
+      if (err.code === 'folder_deleted' || err.status === 410) {
+        return sendError(res, 410, 'folder_deleted', 'Folder Google Drive untuk sesi foto ini telah terhapus atau tidak lagi tersedia di Google Drive.');
+      }
+      if (err.code === 'folder_private' || err.status === 403) {
+        return sendError(res, 403, 'folder_private', 'Folder Google Drive untuk sesi foto ini bersifat privat. Hubungi studio untuk membuka akses folder.');
+      }
       return sendError(res, 503, 'drive_unavailable', err.message || 'Daftar foto belum bisa dimuat dari Google Drive.');
     }
   }
@@ -1010,6 +1338,12 @@ export async function handleRequest(req, res) {
         files: formatted
       });
     } catch (err) {
+      if (err.code === 'folder_deleted' || err.status === 410) {
+        return sendError(res, 410, 'folder_deleted', 'Folder hasil edit di Google Drive telah terhapus atau tidak lagi tersedia.');
+      }
+      if (err.code === 'folder_private' || err.status === 403) {
+        return sendError(res, 403, 'folder_private', 'Folder hasil edit di Google Drive bersifat privat. Hubungi studio untuk membuka akses folder.');
+      }
       return sendError(res, 503, 'drive_unavailable', err.message || 'Daftar foto hasil edit belum bisa dimuat.');
     }
   }
@@ -1072,7 +1406,7 @@ export async function handleRequest(req, res) {
       target.note = String(body.note).slice(0, 5000);
     }
 
-    await saveGalleries(galleries);
+    await saveSingleGallery(target);
     return sendJson(res, 200, {
       ok: true,
       selectedIds: finalIds,
@@ -1098,7 +1432,7 @@ export async function handleRequest(req, res) {
     }
 
     const galleries = getGalleries();
-    const target = galleries.find(x => x.id === g.id);
+    const target = galleries.find(x => String(x.id) === String(g.id));
     if (!target) return sendError(res, 404, 'not_found', 'Galeri tidak ditemukan');
 
     const rawIds = body.ids !== undefined
@@ -1139,7 +1473,7 @@ export async function handleRequest(req, res) {
     target.submitted_at = submittedAt;
     target.updated_at = submittedAt;
 
-    await saveGalleries(galleries);
+    await saveSingleGallery(target);
     return sendJson(res, 200, {
       ok: true,
       submittedAt,
@@ -1148,8 +1482,19 @@ export async function handleRequest(req, res) {
   }
 
   // ----------------------------------------------------
-  // EDITOR API ROUTES
+  // EDITOR API ROUTES (ALL REQUIRE AUTHENTICATION)
   // ----------------------------------------------------
+  if (apiPath.startsWith('/editor/') || apiPath === '/editor') {
+    const auth = verifyEditor(req, url);
+    if (!auth.ok) {
+      return sendError(res, auth.status || 401, auth.code || 'unauthorized', auth.error);
+    }
+  }
+
+  // GET /api/editor/session (Verify Editor Key)
+  if (apiPath === '/editor/session' && method === 'GET') {
+    return sendJson(res, 200, { ok: true });
+  }
 
   // GET /api/editor/key
   if (apiPath === '/editor/key' && method === 'GET') {
@@ -1198,6 +1543,37 @@ export async function handleRequest(req, res) {
           fileCount: (testBody.files || []).length,
           hasMorePages: Boolean(testBody.nextPageToken)
         };
+
+        if (testBody.files && testBody.files.length > 0) {
+          const sampleFile = testBody.files[0];
+          const tg0 = Date.now();
+          try {
+            const getUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sampleFile.id)}?fields=id,name,mimeType,thumbnailLink&supportsAllDrives=true&key=${encodeURIComponent(GOOGLE_API_KEY)}`;
+            const getResp = await fetch(getUrl);
+            const getDur = Date.now() - tg0;
+            const getBody = await getResp.json();
+            getTest = {
+              fileId: sampleFile.id,
+              name: getBody?.name || sampleFile.name,
+              mimeType: getBody?.mimeType || sampleFile.mimeType,
+              httpStatus: getResp.status,
+              errorStatus: getBody?.error?.status || null,
+              errorReason: getBody?.error?.errors?.[0]?.reason || null,
+              errorMessage: getBody?.error?.message || null,
+              durationMs: getDur
+            };
+          } catch (getErr) {
+            getTest = {
+              fileId: sampleFile.id,
+              name: sampleFile.name,
+              mimeType: sampleFile.mimeType,
+              httpStatus: 0,
+              errorStatus: 'NETWORK_ERROR',
+              errorMessage: getErr.message,
+              durationMs: Date.now() - tg0
+            };
+          }
+        }
       } catch (err) {
         listTest = {
           httpStatus: 0,
@@ -1236,13 +1612,6 @@ export async function handleRequest(req, res) {
         cacheSizeMb: Number((cacheBytes / (1024 * 1024)).toFixed(2))
       }
     });
-  }
-
-  // All subsequent editor API endpoints require editor authentication
-  if (apiPath.startsWith('/editor/')) {
-    if (!verifyEditor(req, url)) {
-      return sendError(res, 401, 'unauthorized', 'Kunci editor tidak valid atau sudah diganti.');
-    }
   }
 
   // GET /api/editor/settings
@@ -1299,6 +1668,13 @@ export async function handleRequest(req, res) {
 
   // POST /api/editor/drive/resolve
   if (apiPath === '/editor/drive/resolve' && method === 'POST') {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit(resolveRateMap, ip, 30, 60000);
+    if (!rl.allowed) {
+      return sendError(res, 429, 'rate_limited', 'Terlalu banyak permintaan pengecekan folder. Silakan tunggu sebentar.');
+    }
+    recordRateHit(resolveRateMap, ip, 60000);
+
     let body = {};
     try { body = await readJsonBody(req); } catch {}
     const input = body.input || body.folder_id || url.searchParams.get('input');
@@ -1384,7 +1760,7 @@ export async function handleRequest(req, res) {
     };
 
     galleries.push(newGallery);
-    await saveGalleries(galleries);
+    await saveSingleGallery(newGallery);
 
     // Warm-up cache in background
     getFileIndex(folderId).catch(() => {});
@@ -1418,7 +1794,7 @@ export async function handleRequest(req, res) {
       gallery.status = 'reopened';
       gallery.reopened_at = now;
       gallery.updated_at = now;
-      await saveGalleries(galleries);
+      await saveSingleGallery(gallery);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -1427,8 +1803,9 @@ export async function handleRequest(req, res) {
       const newToken = generateRandomToken(32);
       gallery.token = newToken;
       gallery.updated_at = getCurrentTimestamp();
-      await saveGalleries(galleries);
-      return sendJson(res, 200, { link: `${baseUrl}/client?k=${newToken}` });
+      await saveSingleGallery(gallery);
+      const cat = gallery.category === 'wedding' ? 'wedding' : 'studio';
+      return sendJson(res, 200, { link: `${baseUrl}/${cat}/client?k=${newToken}` });
     }
 
     // POST /api/editor/galleries/:id/resync
@@ -1437,6 +1814,12 @@ export async function handleRequest(req, res) {
         const detail = await buildEditorGalleryDetail(gallery, true, baseUrl);
         return sendJson(res, 200, detail);
       } catch (err) {
+        if (err.code === 'folder_deleted' || err.status === 410) {
+          return sendError(res, 410, 'folder_deleted', 'Folder Google Drive untuk galeri ini telah terhapus atau tidak lagi tersedia di Google Drive.');
+        }
+        if (err.code === 'folder_private' || err.status === 403) {
+          return sendError(res, 403, 'folder_private', 'Folder Google Drive bersifat privat. Pastikan akses folder diatur ke "Siapa saja yang memiliki link".');
+        }
         return sendError(res, 500, 'resync_error', err.message);
       }
     }
@@ -1464,6 +1847,12 @@ export async function handleRequest(req, res) {
           photos: formatted
         });
       } catch (err) {
+        if (err.code === 'folder_deleted' || err.status === 410) {
+          return sendError(res, 410, 'folder_deleted', 'Folder Google Drive untuk galeri ini telah terhapus atau tidak lagi tersedia di Google Drive.');
+        }
+        if (err.code === 'folder_private' || err.status === 403) {
+          return sendError(res, 403, 'folder_private', 'Folder Google Drive bersifat privat. Pastikan akses folder diatur ke "Siapa saja yang memiliki link".');
+        }
         return sendError(res, 500, 'photos_error', err.message || 'Gagal memuat foto dari Google Drive.');
       }
     }
@@ -1504,7 +1893,7 @@ export async function handleRequest(req, res) {
       gallery.submitted_at = gallery.submitted_at || now;
       gallery.updated_at = now;
 
-      await saveGalleries(galleries);
+      await saveSingleGallery(gallery);
       return sendJson(res, 200, {
         ok: true,
         count: rawIds.length,
@@ -1512,13 +1901,48 @@ export async function handleRequest(req, res) {
       });
     }
 
+    // POST /api/editor/galleries/:id/clean-missing
+    if (subAction === 'clean-missing' && method === 'POST') {
+      let files = [];
+      try {
+        files = await getFileIndex(gallery.source_folder_id, true);
+      } catch (err) {
+        if (err.code === 'folder_deleted' || err.status === 410) {
+          return sendError(res, 410, 'folder_deleted', 'Folder Google Drive telah terhapus sehingga daftar berkas tidak bisa diverifikasi.');
+        }
+        return sendError(res, 503, 'drive_unavailable', 'Gagal memverifikasi berkas dari Google Drive. Coba lagi sebentar.');
+      }
+      const fileMap = new Set(files.map(f => f.id));
+      let currentIds = Array.isArray(gallery.selected_ids) ? gallery.selected_ids : [];
+      if (typeof currentIds === 'string') {
+        try { currentIds = JSON.parse(currentIds); } catch { currentIds = []; }
+      }
+      const survivingIds = currentIds.filter(id => fileMap.has(id));
+      const removedCount = currentIds.length - survivingIds.length;
+
+      const meta = gallery.selected_meta || {};
+      for (const id of currentIds) {
+        if (!fileMap.has(id)) {
+          delete meta[id];
+        }
+      }
+
+      gallery.selected_ids = survivingIds;
+      gallery.selected_meta = meta;
+      gallery.selected_count = survivingIds.length;
+      gallery.updated_at = getCurrentTimestamp();
+      await saveSingleGallery(gallery);
+
+      return sendJson(res, 200, {
+        ok: true,
+        removedCount,
+        remainingCount: survivingIds.length
+      });
+    }
+
     // DELETE /api/editor/galleries/:id or POST .../delete
     if ((method === 'DELETE' && !subAction) || subAction === 'delete') {
-      const idx = galleries.findIndex(g => g.id === galleryId);
-      if (idx !== -1) {
-        galleries.splice(idx, 1);
-        await saveGalleries(galleries);
-      }
+      await deleteGalleryById(galleryId);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -1529,7 +1953,14 @@ export async function handleRequest(req, res) {
         const detail = await buildEditorGalleryDetail(gallery, forceRefresh, baseUrl);
         return sendJson(res, 200, detail);
       } catch (err) {
-        return sendError(res, 500, 'detail_error', err.message);
+        console.error(`[Error GET /editor/galleries/${galleryId}]:`, err);
+        if (err.code === 'folder_deleted' || err.status === 410) {
+          return sendError(res, 410, 'folder_deleted', 'Folder Google Drive untuk galeri ini telah terhapus atau tidak lagi tersedia di Google Drive.');
+        }
+        if (err.code === 'folder_private' || err.status === 403) {
+          return sendError(res, 403, 'folder_private', 'Folder Google Drive bersifat privat. Pastikan akses folder diatur ke "Siapa saja yang memiliki link".');
+        }
+        return sendError(res, 500, 'detail_error', 'Gagal memuat berkas galeri dari Google Drive. Silakan coba lagi.');
       }
     }
 
@@ -1574,55 +2005,20 @@ export async function handleRequest(req, res) {
       }
 
       gallery.updated_at = getCurrentTimestamp();
-      await saveGalleries(galleries);
+      await saveSingleGallery(gallery);
       return sendJson(res, 200, { ok: true });
-    }
-  }
-
-  // ----------------------------------------------------
-  // STATIC FILE SERVING (HTML, CSS, JS)
-  // ----------------------------------------------------
-  if (method === 'GET') {
-    let filePath = '';
-    if (pathname === '/' || pathname === '/client' || pathname === '/studio/client' || pathname === '/wedding/client') {
-      filePath = path.join(PUBLIC_DIR, 'client.html');
-    } else if (pathname === '/editor' || pathname === '/studio/editor' || pathname === '/wedding/editor') {
-      filePath = path.join(PUBLIC_DIR, 'editor.html');
-    } else {
-      filePath = path.join(PUBLIC_DIR, pathname);
-    }
-
-    // Safe path resolution inside PUBLIC_DIR
-    const resolvedPath = path.resolve(filePath);
-    if (resolvedPath.startsWith(PUBLIC_DIR) && fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-      const ext = path.extname(resolvedPath).toLowerCase();
-      const mimeTypes = {
-        '.html': 'text/html; charset=utf-8',
-        '.css': 'text/css; charset=utf-8',
-        '.js': 'application/javascript; charset=utf-8',
-        '.json': 'application/json; charset=utf-8',
-        '.svg': 'image/svg+xml',
-        '.png': 'image/png',
-        '.jpg': 'image/jpeg',
-        '.jpeg': 'image/jpeg',
-        '.gif': 'image/gif',
-        '.webp': 'image/webp',
-        '.ico': 'image/x-icon'
-      };
-
-      const contentType = mimeTypes[ext] || 'application/octet-stream';
-      const stat = fs.statSync(resolvedPath);
-      res.writeHead(200, {
-        'Content-Type': contentType,
-        'Content-Length': stat.size,
-        'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=86400'
-      });
-      return fs.createReadStream(resolvedPath).pipe(res);
     }
   }
 
   // Not found
   return sendError(res, 404, 'not_found', 'Halaman atau endpoint tidak ditemukan');
+  } catch (err) {
+    console.error('[Server Error]:', err);
+    if (!res.headersSent) {
+      return sendError(res, 500, 'internal_server_error', 'Terjadi kesalahan pada server. Silakan coba beberapa saat lagi.');
+    }
+    try { res.end(); } catch {}
+  }
 }
 
 // ==========================================

@@ -33,10 +33,12 @@ const memoryState = {
   settings: null,
   filesCache: null,
   isInitialized: false,
-  isCloudSynced: false
+  isCloudSynced: false,
+  lastCloudSyncAt: 0
 };
 
 let initPromise = null;
+const CLOUD_SYNC_TTL_MS = 2500;
 
 // Micro-batching debounce timers for cloud uploads (used on non-serverless)
 const cloudDebounceTimers = new Map();
@@ -213,30 +215,52 @@ async function getGoogleAccessToken(cfg) {
 // ==========================================
 // 5. FIREBASE REALTIME DATABASE REST CLIENT
 // ==========================================
+async function rtdbRequest(rtdbPath, method = 'GET', data = undefined, timeoutMs = 6000) {
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.isRtdb) return { ok: false, data: null };
+
+  const token = cfg.hasServiceAccount ? await getGoogleAccessToken(cfg) : null;
+  const authQuery = (!token && cfg.hasSecret) ? `?auth=${encodeURIComponent(cfg.databaseSecret)}` : '';
+  const headers = {
+    ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+  };
+
+  const cleanPath = String(rtdbPath || '').replace(/^\/+|\/+$/g, '');
+  const encodedSegments = cleanPath.split('/').map(s => encodeURIComponent(s)).join('/');
+  const url = `${cfg.rtdbUrl}/${encodedSegments}.json${authQuery}`;
+
+  const resp = await fetch(url, {
+    method,
+    headers,
+    ...(data !== undefined ? { body: JSON.stringify(data) } : {}),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    console.warn(`[Storage] RTDB ${method} /${cleanPath}.json returned HTTP ${resp.status}: ${errText}`);
+    return { ok: false, status: resp.status, data: null };
+  }
+
+  if (method === 'GET') {
+    const parsed = await resp.json().catch(() => null);
+    return { ok: true, status: resp.status, data: parsed };
+  }
+  return { ok: true, status: resp.status, data: null };
+}
+
 async function fetchFromRtdb(key) {
   const cfg = getFirebaseConfig();
   if (!cfg || !cfg.isRtdb) return null;
 
   try {
-    const token = cfg.hasServiceAccount ? await getGoogleAccessToken(cfg) : null;
-    const authQuery = (!token && cfg.hasSecret) ? `?auth=${encodeURIComponent(cfg.databaseSecret)}` : '';
-    const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
+    const rootRes = await rtdbRequest(key, 'GET', undefined, 5000);
+    if (rootRes.ok && rootRes.data !== null) return rootRes.data;
 
-    // 1. Check root key (e.g. /galleries.json)
-    const rootUrl = `${cfg.rtdbUrl}/${encodeURIComponent(key)}.json${authQuery}`;
-    const rootResp = await fetch(rootUrl, { headers, signal: AbortSignal.timeout(5000) });
-    if (rootResp.ok) {
-      const rootData = await rootResp.json();
-      if (rootData !== null) return rootData;
-    }
-
-    // 2. Fallback check for nested /data/<key>.json
-    const nestedUrl = `${cfg.rtdbUrl}/data/${encodeURIComponent(key)}.json${authQuery}`;
-    const nestedResp = await fetch(nestedUrl, { headers, signal: AbortSignal.timeout(5000) });
-    if (nestedResp.ok) {
-      const nestedData = await nestedResp.json();
-      if (nestedData !== null) return nestedData;
-    }
+    // Fallback check for legacy nested /data/<key>.json
+    const nestedRes = await rtdbRequest(`data/${key}`, 'GET', undefined, 5000);
+    if (nestedRes.ok && nestedRes.data !== null) return nestedRes.data;
 
     return null;
   } catch (err) {
@@ -250,44 +274,23 @@ async function saveToRtdb(key, data) {
   if (!cfg || !cfg.isRtdb) return false;
 
   try {
-    const token = cfg.hasServiceAccount ? await getGoogleAccessToken(cfg) : null;
-    const authQuery = (!token && cfg.hasSecret) ? `?auth=${encodeURIComponent(cfg.databaseSecret)}` : '';
-    const headers = {
-      'Content-Type': 'application/json',
-      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-    };
-
-    const payload = JSON.stringify(data);
-
-    // Save directly to root (e.g. /galleries.json)
-    const rootUrl = `${cfg.rtdbUrl}/${encodeURIComponent(key)}.json${authQuery}`;
-    const resp = await fetch(rootUrl, {
-      method: 'PUT',
-      headers,
-      body: payload,
-      signal: AbortSignal.timeout(6000)
-    });
-
-    if (!resp.ok) {
-      const errText = await resp.text();
-      console.warn(`[Storage] RTDB PUT /${key}.json returned HTTP ${resp.status}: ${errText}`);
-      return false;
-    }
-
-    // Also mirror to /data/<key>.json for backward compatibility
-    try {
-      const nestedUrl = `${cfg.rtdbUrl}/data/${encodeURIComponent(key)}.json${authQuery}`;
-      await fetch(nestedUrl, {
-        method: 'PUT',
-        headers,
-        body: payload,
-        signal: AbortSignal.timeout(4000)
-      });
-    } catch {}
-
-    return true;
+    const res = await rtdbRequest(key, 'PUT', data, 6000);
+    return res.ok;
   } catch (err) {
     console.warn(`[Storage] RTDB save for ${key} failed:`, err.message);
+    return false;
+  }
+}
+
+async function deleteFromRtdb(key) {
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.isRtdb) return false;
+
+  try {
+    const res = await rtdbRequest(key, 'DELETE', undefined, 6000);
+    return res.ok;
+  } catch (err) {
+    console.warn(`[Storage] RTDB delete for ${key} failed:`, err.message);
     return false;
   }
 }
@@ -498,27 +501,48 @@ export function initStorage() {
   }
 }
 
-// Ensures storage is initialized and synced from cloud before serving requests (critical for Vercel cold starts)
-export async function ensureStorageReady() {
-  if (memoryState.isCloudSynced) return true;
-  if (!initPromise) {
-    initPromise = (async () => {
-      initStorage();
-      if (isFirebaseReady()) {
-        try {
-          await syncFromCloud();
-        } catch (err) {
-          console.warn('[Storage] ensureStorageReady sync error:', err.message);
+// Ensures storage is initialized and synced from cloud before serving requests (critical for Vercel cold starts & multi-instance consistency)
+export async function ensureStorageReady(forceFresh = false) {
+  const isStale = IS_VERCEL && isFirebaseReady() && (Date.now() - memoryState.lastCloudSyncAt > CLOUD_SYNC_TTL_MS);
+  if (memoryState.isCloudSynced && !forceFresh && !isStale) return true;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    initStorage();
+    if (isFirebaseReady()) {
+      try {
+        const ok = await syncFromCloud();
+        if (ok) {
+          memoryState.isCloudSynced = true;
+          memoryState.lastCloudSyncAt = Date.now();
         }
+      } catch (err) {
+        console.warn('[Storage] ensureStorageReady sync error:', err.message);
       }
+    } else {
       memoryState.isCloudSynced = true;
-      return true;
-    })();
+    }
+    return true;
+  })();
+
+  try {
+    return await initPromise;
+  } finally {
+    initPromise = null;
   }
-  return initPromise;
 }
 
-// Asynchronously sync from cloud backend at boot time
+function galleriesListToMap(list) {
+  const map = {};
+  for (const g of normalizeArray(list)) {
+    if (g && g.id !== undefined && g.id !== null) {
+      map[`g_${g.id}`] = g;
+    }
+  }
+  return map;
+}
+
+// Asynchronously sync from cloud backend
 export async function syncFromCloud() {
   if (!isFirebaseReady()) return false;
 
@@ -527,20 +551,28 @@ export async function syncFromCloud() {
     // Priority 1: Firebase Realtime Database (RTDB)
     // --------------------------------------------------
     if (isRtdbReady()) {
-      // 1. Galleries Sync
-      const rtdbGalleries = await fetchFromRtdb('galleries');
-      if (rtdbGalleries !== null) {
-        const parsed = normalizeArray(rtdbGalleries);
+      // 1. Galleries Sync (prefer granular galleries_by_id, fallback to legacy galleries array)
+      const rtdbMap = await fetchFromRtdb('galleries_by_id');
+      if (rtdbMap !== null && typeof rtdbMap === 'object') {
+        const parsed = normalizeArray(rtdbMap).filter(g => g && typeof g === 'object' && g.token);
         memoryState.galleries = parsed;
         writeJsonFile(GALLERIES_FILE, parsed);
-        console.log(`[Storage] Successfully synced ${parsed.length} galleries from Firebase Realtime Database`);
       } else {
-        // Cold-start seed to cloud if remote is empty
-        if (memoryState.galleries && memoryState.galleries.length > 0) {
+        const rtdbGalleries = await fetchFromRtdb('galleries');
+        if (rtdbGalleries !== null) {
+          const parsed = normalizeArray(rtdbGalleries).filter(g => g && typeof g === 'object' && g.token);
+          memoryState.galleries = parsed;
+          writeJsonFile(GALLERIES_FILE, parsed);
+          if (parsed.length > 0) {
+            await saveToRtdb('galleries_by_id', galleriesListToMap(parsed));
+          }
+          console.log(`[Storage] Migrated ${parsed.length} galleries from legacy RTDB path`);
+        } else if (memoryState.galleries && memoryState.galleries.length > 0) {
+          const map = galleriesListToMap(memoryState.galleries);
           if (IS_VERCEL) {
-            await saveToRtdb('galleries', memoryState.galleries);
+            await saveToRtdb('galleries_by_id', map);
           } else {
-            queueCloudSync('galleries.json', memoryState.galleries);
+            queueCloudSync('galleries_by_id.json', map);
           }
         }
       }
@@ -550,21 +582,21 @@ export async function syncFromCloud() {
       if (rtdbSettings !== null && typeof rtdbSettings === 'object') {
         memoryState.settings = { ...(memoryState.settings || {}), ...rtdbSettings };
         writeJsonFile(SETTINGS_FILE, memoryState.settings);
-      } else {
-        if (memoryState.settings) {
-          if (IS_VERCEL) {
-            await saveToRtdb('settings', memoryState.settings);
-          } else {
-            queueCloudSync('settings.json', memoryState.settings);
-          }
+      } else if (memoryState.settings) {
+        if (IS_VERCEL) {
+          await saveToRtdb('settings', memoryState.settings);
+        } else {
+          queueCloudSync('settings.json', memoryState.settings);
         }
       }
 
-      // 3. Files Cache Sync
-      const rtdbCache = await fetchFromRtdb('files_cache');
-      if (rtdbCache !== null && typeof rtdbCache === 'object') {
-        memoryState.filesCache = { ...(memoryState.filesCache || {}), ...rtdbCache };
-        writeJsonFile(FILES_CACHE_FILE, memoryState.filesCache);
+      // 3. Files Cache Sync (only on initial boot or empty cache to keep warm calls fast)
+      if (!memoryState.isCloudSynced || !memoryState.filesCache || Object.keys(memoryState.filesCache).length === 0) {
+        const rtdbCache = await fetchFromRtdb('files_cache');
+        if (rtdbCache !== null && typeof rtdbCache === 'object') {
+          memoryState.filesCache = { ...(memoryState.filesCache || {}), ...rtdbCache };
+          writeJsonFile(FILES_CACHE_FILE, memoryState.filesCache);
+        }
       }
 
       return true;
@@ -649,6 +681,48 @@ export function getGalleries() {
   return memoryState.galleries || [];
 }
 
+export async function saveSingleGallery(gallery) {
+  if (!memoryState.isInitialized) initStorage();
+  if (!gallery) return false;
+  const list = [...(memoryState.galleries || [])];
+  const idx = list.findIndex(x => String(x.id) === String(gallery.id));
+  if (idx !== -1) list[idx] = gallery;
+  else list.push(gallery);
+  memoryState.galleries = list;
+  writeJsonFile(GALLERIES_FILE, list);
+
+  if (isRtdbReady()) {
+    await saveToRtdb(`galleries_by_id/g_${gallery.id}`, gallery);
+    memoryState.lastCloudSyncAt = Date.now();
+  } else if (isFirebaseStorageReady()) {
+    if (IS_VERCEL) {
+      await uploadToGcs('data/galleries.json', JSON.stringify(list, null, 2));
+    } else {
+      queueCloudSync('galleries.json', list);
+    }
+  }
+  return true;
+}
+
+export async function deleteGalleryById(galleryId) {
+  if (!memoryState.isInitialized) initStorage();
+  const list = (memoryState.galleries || []).filter(g => String(g.id) !== String(galleryId));
+  memoryState.galleries = list;
+  writeJsonFile(GALLERIES_FILE, list);
+
+  if (isRtdbReady()) {
+    await deleteFromRtdb(`galleries_by_id/g_${galleryId}`);
+    memoryState.lastCloudSyncAt = Date.now();
+  } else if (isFirebaseStorageReady()) {
+    if (IS_VERCEL) {
+      await uploadToGcs('data/galleries.json', JSON.stringify(list, null, 2));
+    } else {
+      queueCloudSync('galleries.json', list);
+    }
+  }
+  return true;
+}
+
 export async function saveGalleries(galleries) {
   if (!memoryState.isInitialized) initStorage();
   const valid = normalizeArray(galleries);
@@ -659,15 +733,18 @@ export async function saveGalleries(galleries) {
 
   // 2. Cloud sync
   if (IS_VERCEL) {
-    // Vercel serverless: write directly without debounce so the lambda does not freeze before completion
     if (isRtdbReady()) {
-      await saveToRtdb('galleries', valid);
+      await saveToRtdb('galleries_by_id', galleriesListToMap(valid));
+      memoryState.lastCloudSyncAt = Date.now();
     } else if (isFirebaseStorageReady()) {
       await uploadToGcs('data/galleries.json', JSON.stringify(valid, null, 2));
     }
   } else {
-    // Local / VPS: micro-batch with debounce
-    queueCloudSync('galleries.json', valid);
+    if (isRtdbReady()) {
+      queueCloudSync('galleries_by_id.json', galleriesListToMap(valid));
+    } else {
+      queueCloudSync('galleries.json', valid);
+    }
   }
 
   return true;
@@ -706,6 +783,27 @@ export async function saveSettings(settings) {
 export function getFilesCache() {
   if (!memoryState.isInitialized) initStorage();
   return memoryState.filesCache || {};
+}
+
+export async function saveSingleFolderCache(folderId, entry) {
+  if (!memoryState.isInitialized) initStorage();
+  if (!folderId || !entry) return false;
+  const cache = memoryState.filesCache || {};
+  cache[folderId] = entry;
+  memoryState.filesCache = cache;
+
+  writeJsonFile(FILES_CACHE_FILE, cache);
+
+  if (isRtdbReady()) {
+    await saveToRtdb(`files_cache/${folderId}`, entry);
+  } else if (isFirebaseStorageReady()) {
+    if (IS_VERCEL) {
+      await uploadToGcs('data/files_cache.json', JSON.stringify(cache, null, 2));
+    } else {
+      queueCloudSync('files_cache.json', cache);
+    }
+  }
+  return true;
 }
 
 export async function saveFilesCache(cache) {

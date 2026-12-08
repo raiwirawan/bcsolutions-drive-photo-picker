@@ -69,10 +69,10 @@
 .st-client-card-header { display: flex; justify-content: space-between; align-items: center; gap: var(--st-space-2); }
 .st-client-card-title { font-size: 1.25rem; font-weight: 700; margin: 0; }
 .st-badge-status { padding: 4px 12px; border-radius: var(--st-radius-pill); font-size: 13px; font-weight: 600; white-space: nowrap; }
-.st-status-unstarted { background: #1f1f1f; color: #a3a3a3; }
-.st-status-draft { background: #112A45; color: #177DDC; }
-.st-status-submitted { background: #162B12; color: #49AA19; }
-.st-status-reopened { background: #2A121F; color: #CB2B83; }
+.st-status-unstarted { background: #1f1f1f; color: #d4d4d8; }
+.st-status-draft { background: #112A45; color: #60a5fa; }
+.st-status-submitted { background: #162B12; color: #4ade80; }
+.st-status-reopened { background: #2A121F; color: #f472b6; }
 
 .st-editor-photo-grid {
   display: grid;
@@ -495,5 +495,76 @@
   font-weight: 700;
   color: var(--st-text);
 }
+
+/* Editor Login Card, Notice Boxes & Backup Modal Dark Surface */
+.st-auth-card {
+  background: var(--st-surface);
+  border: 1px solid var(--st-border);
+  border-radius: var(--st-radius-xl);
+  padding: 32px 24px;
+  max-width: 440px;
+  margin: 40px auto 0;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+.st-auth-input-wrap {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.st-auth-toggle-btn {
+  height: 44px;
+  padding: 0 14px;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.st-notice-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--st-radius-md);
+  font-size: 13.5px;
+  line-height: 1.5;
+  margin-bottom: var(--st-space-3);
+}
+.st-notice-box--success {
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(74, 222, 128, 0.4);
+  color: #bbf7d0;
+}
+.st-notice-box--warning {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+}
+
+.st-backup-card {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--st-border);
+  border-radius: var(--st-radius-md);
+  padding: 14px;
+  margin-top: 14px;
+}
+.st-backup-preview {
+  display: none;
+  background: var(--st-bg);
+  color: var(--st-text);
+  border: 1px dashed var(--st-border);
+  border-radius: var(--st-radius-sm);
+  padding: 12px;
+  font-size: 13px;
+  margin-bottom: 12px;
+  line-height: 1.55;
+}
+.st-backup-preview--valid {
+  border-color: rgba(74, 222, 128, 0.5);
+  background: rgba(34, 197, 94, 0.08);
+}
+.st-backup-preview--error {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(239, 68, 68, 0.1);
+}
+
 
 

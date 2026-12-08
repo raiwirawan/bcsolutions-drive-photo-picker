@@ -1,6 +1,6 @@
 /* studio-editor.js */
 (function() {
-  const { apiFetch, esc, openDialog, closeDialog, toast, confirmDialog, copyText, toAbsoluteUrl, extractFolderId } = window.StudioApp;
+  const { apiFetch, esc, openDialog, closeDialog, toast, confirmDialog, alertModal, copyText, toAbsoluteUrl, extractFolderId, getFriendlyError } = window.StudioApp;
 
   let currentCategory = (window.StudioConfig && window.StudioConfig.category) ||
     (window.location.pathname.includes('/wedding') ? 'wedding' : 'studio');
@@ -35,42 +35,134 @@
       const key = url.searchParams.get('key');
       if (key) {
         localStorage.setItem('st_editor_key', key);
+        sessionStorage.setItem('st_editor_key', key);
         url.searchParams.delete('key');
         window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
       }
     } catch (e) {}
-    if (window.StudioConfig && window.StudioConfig.isAdmin) return 'admin';
-    return localStorage.getItem('st_editor_key');
+    try {
+      return localStorage.getItem('st_editor_key') || sessionStorage.getItem('st_editor_key') || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function clearEditorKey() {
+    try { localStorage.removeItem('st_editor_key'); } catch {}
+    try { sessionStorage.removeItem('st_editor_key'); } catch {}
   }
 
   async function init() {
     const key = getEditorKey();
-    if (!key && !(window.StudioConfig && window.StudioConfig.isAdmin)) {
-      return renderError('Link tidak valid atau sesi berakhir. Mintalah link editor terbaru dari admin.');
+    if (!key) {
+      return renderLoginScreen();
+    }
+
+    try {
+      await apiFetch('/editor/session');
+    } catch (err) {
+      if (err.status === 401) {
+        clearEditorKey();
+        return renderLoginScreen('Kunci editor tidak valid atau sudah diganti. Silakan masukkan kunci terbaru.');
+      }
+      if (err.status === 429) {
+        return renderLoginScreen(err.message);
+      }
+      return renderError(err.message || 'Gagal memverifikasi sesi editor.');
     }
 
     renderApp();
     await loadGalleries();
+    loadAdminPanel();
 
-    if (window.StudioConfig && window.StudioConfig.isAdmin) {
-      loadAdminPanel();
-    }
-
+    if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
       loadGalleries(true);
     }, 15000);
   }
 
-  function renderError(msg) {
-    if (pollTimer) clearInterval(pollTimer);
+  function renderLoginScreen(errorMsg = '') {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
     $('st-app').innerHTML = `
-      <div class="st-container" style="padding: 64px 16px; text-align: center;">
-        <div style="background: var(--st-surface); border: 1px solid var(--st-border); border-radius: var(--st-radius-xl); padding: 32px; max-width: 520px; margin: 0 auto;">
-          <h2 style="color: #ff4d4f; margin-bottom: 12px;">Akses Ditolak</h2>
-          <p class="st-text-muted" style="margin: 0 auto;">${esc(msg)}</p>
+      <main class="st-container" style="padding: 40px 16px;">
+        <div class="st-auth-card" role="region" aria-labelledby="st-authTitle">
+          <h1 id="st-authTitle" style="font-size: 24px; margin-bottom: 8px;">Masuk Dashboard Editor</h1>
+          <p class="st-text-muted" style="font-size: 14px; margin-bottom: 20px;">
+            Masukkan kunci akses editor untuk mengelola galeri foto klien.
+          </p>
+          ${errorMsg ? `<div class="st-banner" style="border-color: rgba(248, 113, 113, 0.55); color: #fca5a5; font-size: 13.5px; margin-bottom: 16px;">${esc(errorMsg)}</div>` : ''}
+          <form id="st-loginForm">
+            <div class="st-form-group">
+              <label for="st-loginKeyInput">Kunci Akses Editor</label>
+              <div class="st-auth-input-wrap">
+                <input type="password" id="st-loginKeyInput" class="st-form-control" required autocomplete="current-password" placeholder="Masukkan kunci editor..." autofocus>
+                <button type="button" class="st-btn st-btn-outline st-auth-toggle-btn" id="st-loginToggleVis" aria-label="Tampilkan kunci">Lihat</button>
+              </div>
+            </div>
+            <button type="submit" class="st-btn st-btn-primary" id="st-loginSubmitBtn" style="width: 100%; margin-top: 8px;">
+              Masuk ke Dashboard
+            </button>
+          </form>
         </div>
-      </div>
+      </main>
     `;
+
+    const inputEl = $('st-loginKeyInput');
+    const toggleBtn = $('st-loginToggleVis');
+    if (toggleBtn && inputEl) {
+      toggleBtn.onclick = () => {
+        const isPwd = inputEl.type === 'password';
+        inputEl.type = isPwd ? 'text' : 'password';
+        toggleBtn.textContent = isPwd ? 'Sembunyi' : 'Lihat';
+      };
+    }
+
+    const form = $('st-loginForm');
+    if (form) {
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const entered = (inputEl?.value || '').trim();
+        if (!entered) return;
+        const btn = $('st-loginSubmitBtn');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Memverifikasi...';
+        }
+        try {
+          localStorage.setItem('st_editor_key', entered);
+          sessionStorage.setItem('st_editor_key', entered);
+          await apiFetch('/editor/session');
+          toast('Berhasil masuk ke Dashboard Editor', 'success');
+          await init();
+        } catch (err) {
+          clearEditorKey();
+          renderLoginScreen(err.message || 'Kunci akses tidak valid.');
+        }
+      };
+    }
+  }
+
+  function renderError(msg) {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    $('st-app').innerHTML = `
+      <main class="st-container" style="padding: 64px 16px;">
+        <div class="st-state-card st-state-card--error">
+          <h1 class="st-state-card__title" style="color: #f87171;">Akses Ditolak</h1>
+          <p class="st-state-card__desc">${esc(msg)}</p>
+          <div class="st-state-card__actions">
+            <button type="button" class="st-btn st-btn-primary" id="st-errToLoginBtn">Masuk dengan Kunci Editor</button>
+          </div>
+        </div>
+      </main>
+    `;
+    const btn = $('st-errToLoginBtn');
+    if (btn) btn.onclick = () => renderLoginScreen();
   }
 
   async function switchCategory(cat) {
@@ -90,6 +182,7 @@
     closeDetailPanel();
     renderApp();
     await loadGalleries();
+    loadAdminPanel();
   }
 
   function renderApp() {
@@ -109,8 +202,9 @@
             </div>
           </div>
           <div style="display: flex; gap: var(--st-space-2); margin-top: 8px; flex-wrap: wrap;">
-            <button class="st-btn st-btn-primary" id="st-settingsBtn">💬 Pengaturan WA</button>
-            <button class="st-btn st-btn-outline" id="st-backupBtn">📦 Backup & Migrasi</button>
+            <button type="button" class="st-btn st-btn-primary" id="st-settingsBtn">Pengaturan WA</button>
+            <button type="button" class="st-btn st-btn-outline" id="st-backupBtn">Backup &amp; Migrasi</button>
+            <button type="button" class="st-btn st-btn-outline" id="st-logoutBtn" style="margin-left: auto;">Kunci Sesi</button>
           </div>
         </div>
       </header>
@@ -176,8 +270,9 @@
             <label for="st-mLimit">Batas Maksimal Foto</label>
             <input type="number" id="st-mLimit" class="st-form-control" min="0" placeholder="0 = tanpa batas">
           </div>
-          <div class="st-banner" id="st-mWeddingNotice" style="display: none; border-color: #388e3c; color: #2e7d32; font-size: 13px; margin-bottom: var(--st-space-3);">
-            💍 <strong>Mode Wedding:</strong> Kuota pemilihan foto & video otomatis <strong>Unlimited (Tanpa Batas)</strong>.
+          <div class="st-notice-box st-notice-box--success" id="st-mWeddingNotice" style="display: none;">
+            <span aria-hidden="true">💍</span>
+            <div><strong>Mode Wedding:</strong> Kuota pemilihan foto &amp; video otomatis <strong>Unlimited (Tanpa Batas)</strong>.</div>
           </div>
           <div id="st-mTokenSection" class="st-form-group" style="display: none; padding-top: 8px; border-top: 1px solid var(--st-border);">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
@@ -212,44 +307,45 @@
 
       <!-- Dialog Backup & Migrasi Data (Ekspor & Impor JSON) -->
       <div id="st-backupDlg-backdrop" class="st-dialog-backdrop"></div>
-      <div id="st-backupDlg" class="st-dialog" style="max-width: 540px;">
-        <h2>📦 Backup & Migrasi Data (JSON)</h2>
+      <div id="st-backupDlg" class="st-dialog" style="max-width: 540px;" role="dialog" aria-modal="true" aria-labelledby="st-backupTitle">
+        <h2 id="st-backupTitle">Backup &amp; Migrasi Data (JSON)</h2>
         <p class="st-text-muted" style="margin-top: 4px; font-size: 13px;">
           Ekspor atau impor data galeri dan pengaturan dalam format JSON universal. Kompatibel penuh antara DomaiNesia (MySQL) dan Vercel (Firebase).
         </p>
 
         <!-- Bagian Ekspor -->
-        <div style="background: rgba(0,0,0,0.03); border: 1px solid var(--st-border-color, #e2e8f0); border-radius: 8px; padding: 14px; margin-top: 14px;">
-          <h4 style="margin: 0 0 6px 0; font-size: 14px; font-weight: 700;">⬇️ Ekspor Data (Backup)</h4>
+        <div class="st-backup-card">
+          <h4 style="margin: 0 0 6px 0; font-size: 14px; font-weight: 700;">Ekspor Data (Backup)</h4>
           <p class="st-text-muted" style="margin: 0 0 10px 0; font-size: 13px;">
-            Unduh seluruh daftar galeri (beserta status dan pilihan foto klien) dan pengaturan sistem ke dalam file <code>.json</code>.
+            Unduh seluruh daftar galeri (beserta status dan pilihan foto klien) serta pengaturan sistem ke dalam file <code>.json</code>.
           </p>
           <button type="button" class="st-btn st-btn-primary" id="st-exportBtn" style="height: 36px; font-size: 13px;">
-            📥 Unduh File Backup (.json)
+            Unduh File Backup (.json)
           </button>
         </div>
 
         <!-- Bagian Impor -->
-        <div style="background: rgba(0,0,0,0.03); border: 1px solid var(--st-border-color, #e2e8f0); border-radius: 8px; padding: 14px; margin-top: 14px;">
-          <h4 style="margin: 0 0 6px 0; font-size: 14px; font-weight: 700;">⬆️ Impor Data (Restore / Migrasi)</h4>
+        <div class="st-backup-card">
+          <h4 style="margin: 0 0 6px 0; font-size: 14px; font-weight: 700;">Impor Data (Restore / Migrasi)</h4>
           <p class="st-text-muted" style="margin: 0 0 10px 0; font-size: 13px;">
             Pilih file <code>.json</code> hasil ekspor untuk dimasukkan ke sistem ini.
           </p>
 
-          <input type="file" id="st-importFileInput" accept=".json,application/json" style="margin-bottom: 10px; font-size: 13px; width: 100%;">
+          <label for="st-importFileInput" class="st-text-muted" style="display:block; font-size:12px; margin-bottom:6px;">Pilih Berkas Backup JSON</label>
+          <input type="file" id="st-importFileInput" accept=".json,application/json" style="margin-bottom: 10px; font-size: 13px; width: 100%; color: var(--st-text);">
 
           <!-- Preview Berkas Terpilih -->
-          <div id="st-importPreview" style="display: none; background: #fff; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 10px; font-size: 13px; margin-bottom: 12px; line-height: 1.5;"></div>
+          <div id="st-importPreview" class="st-backup-preview"></div>
 
           <!-- Opsi Mode Impor -->
           <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 8px; font-size: 13px;">
             <label style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer;">
               <input type="radio" name="st-import-mode" value="upsert" checked style="margin-top: 2px;">
-              <span><strong>Gabungkan & Perbarui (Upsert) - Direkomendasikan:</strong> Galeri yang cocok (token sama) akan diperbarui, galeri baru ditambahkan. Data galeri lama lainnya tetap aman.</span>
+              <span><strong>Gabungkan &amp; Perbarui (Upsert) (Direkomendasikan):</strong> Galeri dengan token sama akan diperbarui, galeri baru ditambahkan. Data galeri lama lainnya tetap aman.</span>
             </label>
             <label style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer;">
               <input type="radio" name="st-import-mode" value="replace" style="margin-top: 2px;">
-              <span style="color: #dc2626;"><strong>Timpa Total (Replace All):</strong> Hapus seluruh galeri lama di sistem dan ganti seutuhnya dengan isi file JSON ini.</span>
+              <span style="color: #fca5a5;"><strong>Timpa Total (Replace All):</strong> Hapus seluruh galeri lama di sistem dan ganti seutuhnya dengan isi file JSON ini.</span>
             </label>
             <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-top: 4px;">
               <input type="checkbox" id="st-importOverwriteKey">
@@ -258,7 +354,7 @@
           </div>
 
           <button type="button" class="st-btn st-btn-primary" id="st-importSubmitBtn" style="margin-top: 14px; height: 38px; width: 100%;" disabled>
-            🚀 Mulai Impor Data
+            Mulai Impor Data
           </button>
         </div>
 
@@ -314,14 +410,14 @@
       box.innerHTML = `
         <div style="background: var(--st-surface); border: 1px solid var(--st-border); border-radius: var(--st-radius-md); padding: 16px;">
           <h3 style="margin-top:0; margin-bottom:8px;">Akses Editor (Khusus Admin)</h3>
-          <p class="st-text-muted" style="margin-bottom:12px;">Berikan link ini kepada editor. Mereka tidak perlu login WordPress.</p>
+          <p class="st-text-muted" style="margin-bottom:12px;">Berikan link ini kepada editor agar mereka dapat langsung membuka dashboard tanpa memasukkan kunci secara manual.</p>
           <div class="st-link-box">
             <input type="text" readonly value="${esc(editorUrl)}" style="width:100%; background:transparent; border:none; color:var(--st-text); outline:none; cursor:pointer;" id="st-editorLinkInput" title="Klik untuk memilih semua">
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button class="st-btn st-btn-outline" style="height:32px; font-size:13px;" id="st-copyEditorLinkBtn">Salin Link Editor</button>
-            <button class="st-btn st-btn-outline" style="height:32px; font-size:13px; color:#ff4d4f; border-color:#ff4d4f;" id="st-rotateKeyBtn">Rotasi Kunci</button>
-            <button class="st-btn st-btn-outline" style="height:32px; font-size:13px;" id="st-diagBtn">🔍 Cek Diagnostik Drive</button>
+            <button type="button" class="st-btn st-btn-outline" style="height:32px; font-size:13px;" id="st-copyEditorLinkBtn">Salin Link Editor</button>
+            <button type="button" class="st-btn st-btn-outline" style="height:32px; font-size:13px; color:#f87171; border-color:#f87171;" id="st-rotateKeyBtn">Rotasi Kunci</button>
+            <button type="button" class="st-btn st-btn-outline" style="height:32px; font-size:13px;" id="st-diagBtn">Cek Diagnostik Drive</button>
           </div>
           <div id="st-diagResult" style="display:none; margin-top:12px; padding:12px; background:var(--st-bg); border:1px solid var(--st-border); border-radius:var(--st-radius-sm); font-size:13px; overflow-x:auto;"></div>
         </div>
@@ -348,6 +444,7 @@
           const resRotate = await apiFetch('/editor/key/rotate', { method: 'POST' });
           if (resRotate.key) {
             localStorage.setItem('st_editor_key', resRotate.key);
+            sessionStorage.setItem('st_editor_key', resRotate.key);
           }
           toast('Kunci berhasil dirotasi. Silakan salin link yang baru.', 'success');
           loadAdminPanel();
@@ -365,16 +462,22 @@
           const lt = d.filesListTest || {};
           const gt = d.filesGetTest || {};
           const env = d.environment || {};
+          const st = d.storage || {};
+          const dbLabel = st.backend === 'firebase_rtdb'
+            ? 'Firebase RTDB'
+            : (st.backend === 'firebase_storage'
+              ? 'Firebase Storage'
+              : (st.dbConfigured ? `MySQL (${st.connectionType || 'tcp'})` : 'Lokal JSON / In-Memory'));
           out.innerHTML = `
             <div style="display:grid; gap:6px;">
-              <div><strong>API Key Terdefinisi:</strong> ${d.keyDefined ? '✅ Ya' : '❌ Tidak (Mode Demo)'} | <strong>Folder Uji:</strong> <code>${esc(d.testedFolderId || '-')}</code></div>
-              <div><strong>files.list:</strong> HTTP ${esc(lt.httpStatus ?? '-')} (${esc(lt.durationMs ?? '-')} ms) — File: ${esc(lt.fileCount ?? 0)} ${lt.errorReason ? `| ❌ Reason: <code>${esc(lt.errorReason)}</code> (${esc(lt.errorMessage || '')})` : '✅ OK'}</div>
-              <div><strong>files.get:</strong> ${gt.fileId ? `ID <code>${esc(gt.fileId)}</code> → HTTP ${esc(gt.httpStatus)} (${esc(gt.durationMs)} ms) — Nama: <strong>${esc(gt.name || '-')}</strong> (${esc(gt.mimeType || '-')}) ${gt.errorReason ? `| ❌ <code>${esc(gt.errorReason)}</code>` : '✅ OK'}` : 'Belum ada sampel file'}</div>
-              <div class="st-text-muted">PHP ${esc(env.phpVersion)} | DB v${esc(env.dbVersion)} | cURL ${esc(env.curlVersion)} | ObjectCache: ${env.extObjectCache ? 'Ya' : 'Tidak'} | Disk Cache: ${esc(env.cacheFileCount)} file (${esc(env.cacheSizeMb)} MB)</div>
+              <div><strong>API Key Terdefinisi:</strong> ${d.keyDefined ? 'Ya (Aktif)' : 'Tidak (Mode Demo)'} | <strong>Folder Uji:</strong> <code>${esc(d.testedFolderId || '-')}</code></div>
+              <div><strong>files.list:</strong> ${d.testedFolderId && d.keyDefined ? `HTTP ${esc(lt.httpStatus ?? '-')} (${esc(lt.durationMs ?? '-')} ms), File: ${esc(lt.fileCount ?? 0)} ${lt.errorReason ? `| Reason: <code>${esc(lt.errorReason)}</code> (${esc(lt.errorMessage || '')})` : '(OK)'}` : 'Tidak diuji (Mode Demo / belum ada folder)'}</div>
+              <div><strong>files.get:</strong> ${gt.fileId ? `ID <code>${esc(gt.fileId)}</code>, HTTP ${esc(gt.httpStatus)} (${esc(gt.durationMs)} ms), Nama: <strong>${esc(gt.name || '-')}</strong> (${esc(gt.mimeType || '-')}) ${gt.errorReason ? `| Error: <code>${esc(gt.errorReason)}</code>` : '(OK)'}` : 'Belum ada sampel file'}</div>
+              <div class="st-text-muted">Node ${esc(env.nodeVersion || '-')} | Penyimpanan: ${esc(dbLabel)} (${st.isDbConnected ? 'Terhubung' : 'Mode Fallback'}) | Disk Cache: ${esc(env.cacheFileCount ?? 0)} file (${esc(env.cacheSizeMb ?? 0)} MB)</div>
             </div>
           `;
         } catch (e) {
-          out.innerHTML = `<span style="color:#ff4d4f;">Gagal memuat diagnostik: ${esc(e.message)}</span>`;
+          out.innerHTML = `<span style="color:#f87171;">Gagal memuat diagnostik: ${esc(e.message)}</span>`;
         }
       };
     } catch (e) {
@@ -387,9 +490,9 @@
       galleries = await apiFetch(`/editor/galleries?category=${encodeURIComponent(currentCategory)}`);
       renderGalleries();
     } catch (e) {
-      if (e.status === 401 && !(window.StudioConfig && window.StudioConfig.isAdmin)) {
-        localStorage.removeItem('st_editor_key');
-        renderError('Kunci editor tidak valid atau telah dirotasi oleh Admin. Mintalah link editor terbaru.');
+      if (e.status === 401) {
+        clearEditorKey();
+        renderLoginScreen('Kunci editor tidak valid atau telah dirotasi oleh Admin. Silakan masukkan kunci terbaru.');
         return;
       }
       if (!isBackground && $('st-clientsList')) {
@@ -548,7 +651,9 @@
       outEl.innerHTML = `✅ <strong>${esc(d.name)}</strong> — ${breakdown}`;
       return d.folderId;
     } catch (err) {
-      outEl.innerHTML = `<span style="color:#ff4d4f">❌ Error: ${esc(err.message)}</span>`;
+      console.error('[Editor] Gagal cek folder Drive:', err);
+      const friendlyMsg = (getFriendlyError ? getFriendlyError(err) : null) || 'Folder Google Drive tidak dapat diakses atau format tidak valid.';
+      outEl.innerHTML = `<span style="color:#ff4d4f">❌ ${esc(friendlyMsg)}</span>`;
       return null;
     }
   }
@@ -699,17 +804,21 @@
     const list = [];
     const sz = isLg ? 1600 : 400;
 
-    if (!String(pItem.id).startsWith('demo')) {
-      const gThumb = `https://drive.google.com/thumbnail?id=${encodeURIComponent(pItem.id)}&sz=w${sz}`;
-      const lhThumb = `https://lh3.googleusercontent.com/d/${encodeURIComponent(pItem.id)}=w${sz}`;
-      list.push(gThumb, lhThumb);
-    }
-
     const main = isLg ? (pItem.srcLg || pItem.src) : pItem.src;
     const fallback = isLg ? (pItem.fallbackSrcLg || pItem.fallbackSrc) : pItem.fallbackSrc;
     const fallbacksList = isLg ? (pItem.fallbacksLg || pItem.fallbacks) : pItem.fallbacks;
 
+    // 1. Primary: Local backend proxy (same-origin, bypasses CORS & ORB, persistent disk cache)
     if (main && !list.includes(main)) list.push(main);
+
+    // 2. Direct-to-Google CDN fallback
+    if (!String(pItem.id).startsWith('demo')) {
+      const lhThumb = `https://lh3.googleusercontent.com/d/${encodeURIComponent(pItem.id)}=w${sz}`;
+      const gThumb = `https://drive.google.com/thumbnail?id=${encodeURIComponent(pItem.id)}&sz=w${sz}`;
+      if (!list.includes(lhThumb)) list.push(lhThumb);
+      if (!list.includes(gThumb)) list.push(gThumb);
+    }
+
     if (Array.isArray(fallbacksList)) {
       fallbacksList.forEach(u => {
         if (u && !list.includes(u)) list.push(u);
@@ -799,17 +908,6 @@
       </div>
     `;
 
-    openDialog('st-downloadDlg');
-
-    const closeBtn = $('st-dlCloseBtn');
-    const startZipBtn = $('st-dlStartZipBtn');
-    const directBtn = $('st-dlDirectBtn');
-    const progressSection = $('st-dlProgressSection');
-    const statusMain = $('st-dlStatusMain');
-    const statusPercent = $('st-dlStatusPercent');
-    const statusSub = $('st-dlStatusSub');
-    const progressFill = $('st-dlProgressFill');
-
     let isDownloading = false;
 
     const cancelOrClose = () => {
@@ -819,6 +917,16 @@
       }
       closeDialog('st-downloadDlg');
     };
+
+    openDialog('st-downloadDlg', {
+      onBeforeClose: () => {
+        if (isDownloading && downloadAbortCtrl) {
+          downloadAbortCtrl.abort();
+          toast('Pengunduhan dibatalkan');
+        }
+        return true;
+      }
+    });
 
     closeBtn.onclick = cancelOrClose;
 
@@ -839,7 +947,7 @@
 
       try {
         if (isZip) {
-          await window.StudioZip.downloadGalleryZip({
+          const zipRes = await window.StudioZip.downloadGalleryZip({
             title,
             note,
             photos: photosToDownload,
@@ -851,18 +959,30 @@
               if (p.phase === 'downloading') {
                 statusMain.textContent = `Mengunduh berkas ${p.current} dari ${p.total}`;
                 const sizeStr = p.loadedBytes ? ` (${window.StudioZip.formatBytes(p.loadedBytes)})` : '';
-                statusSub.textContent = `Berkas: ${esc(p.currentName)}${sizeStr}`;
+                statusSub.textContent = `Berkas: ${p.currentName}${sizeStr}`;
               } else if (p.phase === 'packing') {
                 statusMain.textContent = 'Mengompresi arsip ZIP di memori browser...';
                 statusSub.textContent = p.currentName || 'Hampir selesai';
               } else if (p.phase === 'complete') {
-                statusMain.textContent = 'Pengunduhan Selesai! 🎉';
+                statusMain.textContent = 'Pengunduhan Selesai!';
                 statusSub.textContent = p.currentName;
                 progressFill.classList.remove('st-progress-fill--active');
               }
             }
           });
-          toast(`Berhasil mengunduh paket ZIP!`, 'success');
+          if (zipRes && zipRes.missingCount > 0) {
+            toast(`${zipRes.count} berkas diunduh (${zipRes.missingCount} berkas terhapus dilewati).`, 'warning');
+            alertModal({
+              variant: 'warning',
+              title: 'Unduhan Selesai dengan Berkas Dilewati',
+              message: `Sebanyak ${zipRes.count} foto berhasil dikemas ke dalam ZIP. Namun ${zipRes.missingCount} berkas dilewati karena tidak lagi tersedia di Google Drive:`,
+              items: zipRes.missingFiles || [],
+              hint: 'Daftar lengkap berkas yang dilewati juga disertakan di file _daftar_berkas_terhapus.txt di dalam arsip ZIP.',
+              primaryText: 'Mengerti'
+            });
+          } else {
+            toast('Berhasil mengunduh paket ZIP!', 'success');
+          }
         } else {
           await window.StudioZip.downloadFilesDirect({
             photos: photosToDownload,
@@ -986,12 +1106,30 @@
     }
 
     const missingCount = currentPhotos.filter(p => p.nameMissing || !p.name).length;
-    const missingBannerHtml = missingCount > 0 ? `
-      <div class="st-banner" style="justify-content: space-between; flex-wrap: wrap; border-color: #fbbf24; color: #fbbf24;">
-        <span>⚠️ ${missingCount} berkas belum memiliki nama asli dari Google Drive.</span>
-        <button type="button" class="st-btn st-btn-outline" id="st-resyncNamesBtn" style="height: 34px; font-size: 13px; padding: 0 14px; border-color: #fbbf24; color: #fbbf24;">🔄 Muat Ulang Nama</button>
+    const missingFileCount = currentPhotos.filter(p => p.fileMissing).length;
+    const isFolderDeleted = Boolean(data && data.folderDeleted);
+    const isFolderPrivate = Boolean(data && data.folderPrivate);
+
+    const folderBannerHtml = (isFolderDeleted || isFolderPrivate) ? `
+      <div class="st-banner" style="justify-content: space-between; flex-wrap: wrap; border-color: rgba(248, 113, 113, 0.55); color: #fca5a5; margin-bottom: 12px; padding: 14px 18px;">
+        <span style="font-weight: 600;">${isFolderPrivate ? 'Folder Google Drive untuk galeri ini bersifat privat. Pastikan akses folder diatur ke "Siapa saja yang memiliki link".' : 'Folder Google Drive untuk galeri ini telah terhapus atau berada di tempat sampah.'}</span>
+        <button type="button" class="st-btn st-btn-outline" id="st-changeFolderBtn" style="height: 34px; font-size: 13px; padding: 0 14px; border-color: #f87171; color: #fca5a5;">Ganti Folder Sumber</button>
       </div>
     ` : '';
+
+    const missingBannerHtml = missingFileCount > 0 ? `
+      <div class="st-banner" style="justify-content: space-between; flex-wrap: wrap; border-color: rgba(251, 191, 36, 0.55); color: #fde68a; margin-bottom: 12px; padding: 14px 18px;">
+        <span style="font-weight: 600;">${missingFileCount} berkas terpilih telah terhapus dari Google Drive.</span>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="st-btn st-btn-outline" id="st-cleanMissingBtn" style="height: 34px; font-size: 13px; padding: 0 14px; border-color: #fbbf24; color: #fde68a;">Bersihkan Berkas Hilang dari Pilihan</button>
+        </div>
+      </div>
+    ` : (missingCount > 0 ? `
+      <div class="st-banner" style="justify-content: space-between; flex-wrap: wrap; border-color: rgba(251, 191, 36, 0.55); color: #fde68a; margin-bottom: 12px;">
+        <span>${missingCount} berkas belum memiliki nama asli dari Google Drive.</span>
+        <button type="button" class="st-btn st-btn-outline" id="st-resyncNamesBtn" style="height: 34px; font-size: 13px; padding: 0 14px; border-color: #fbbf24; color: #fde68a;">Muat Ulang Nama</button>
+      </div>
+    ` : '');
 
     const csv = 'nama_file,id,tipe\n' + currentPhotos.map(p => {
       const cleanName = (p.nameMissing || !p.name) ? '' : String(p.name);
@@ -1008,13 +1146,14 @@
 
     const filterTabsHtml = hasVideos ? `
       <div class="st-filter-tabs" id="st-editorFilterTabs" style="margin-top: 14px; margin-bottom: 2px;">
-        <button type="button" class="st-filter-tab ${editorMediaTypeFilter === 'all' ? 'st-filter-tab--active' : ''}" data-filter="all">Semua (${currentPhotos.length})</button>
-        <button type="button" class="st-filter-tab ${editorMediaTypeFilter === 'photo' ? 'st-filter-tab--active' : ''}" data-filter="photo">📷 Foto (${photoCount})</button>
-        <button type="button" class="st-filter-tab ${editorMediaTypeFilter === 'video' ? 'st-filter-tab--active' : ''}" data-filter="video">🎬 Video (${videoCount})</button>
+        <button type="button" class="st-filter-tab ${editorMediaTypeFilter === 'all' ? 'st-active' : ''}" data-filter="all">Semua (${currentPhotos.length})</button>
+        <button type="button" class="st-filter-tab ${editorMediaTypeFilter === 'photo' ? 'st-active' : ''}" data-filter="photo">Foto (${photoCount})</button>
+        <button type="button" class="st-filter-tab ${editorMediaTypeFilter === 'video' ? 'st-active' : ''}" data-filter="video">Video (${videoCount})</button>
       </div>
     ` : '';
 
     $('st-detailContent').innerHTML = `
+      ${folderBannerHtml}
       ${noteHtml}
       ${missingBannerHtml}
       <div class="st-detail-toolbar">
@@ -1094,13 +1233,35 @@
     if ($('st-resyncNamesBtn')) {
       $('st-resyncNamesBtn').onclick = () => resyncGalleryNames(id);
     }
+    if ($('st-cleanMissingBtn')) {
+      $('st-cleanMissingBtn').onclick = async () => {
+        const ok = await confirmDialog({
+          title: 'Bersihkan Berkas Hilang?',
+          message: `Sebanyak ${missingFileCount} berkas yang telah terhapus di Google Drive akan dihilangkan dari daftar pilihan galeri ini agar galeri tetap rapi.`,
+          confirmText: 'Ya, Bersihkan',
+          variant: 'warning'
+        });
+        if (ok) {
+          try {
+            await apiFetch(`/editor/galleries/${id}/clean-missing`, { method: 'POST' });
+            toast('Berkas yang terhapus berhasil dibersihkan dari pilihan.', 'success');
+            viewGallery(id, true);
+          } catch (e) {
+            toast(e.message, 'error');
+          }
+        }
+      };
+    }
+    if ($('st-changeFolderBtn')) {
+      $('st-changeFolderBtn').onclick = () => openManageDialog(id);
+    }
 
     if ($('st-editorFilterTabs')) {
       $('st-editorFilterTabs').querySelectorAll('.st-filter-tab').forEach(btn => {
         btn.onclick = () => {
           editorMediaTypeFilter = btn.dataset.filter;
           $('st-editorFilterTabs').querySelectorAll('.st-filter-tab').forEach(b => {
-            b.classList.toggle('st-filter-tab--active', b.dataset.filter === editorMediaTypeFilter);
+            b.classList.toggle('st-active', b.dataset.filter === editorMediaTypeFilter);
           });
           applyEditorFilter();
         };
@@ -1230,9 +1391,13 @@
       card.dataset.i = i;
       card.tabIndex = 0;
 
+      const isMissing = Boolean(p.fileMissing);
       const retryWrap = document.createElement('div');
       retryWrap.className = 'st-img-retry-wrap';
-      retryWrap.innerHTML = `<span>Gagal memuat pratinjau</span><button type="button" class="st-retry-img-btn" data-i="${i}">↻ Muat ulang</button>`;
+      retryWrap.innerHTML = `
+        <span style="color:#fbbf24; font-weight:600; font-size:13px; line-height:1.3;">Berkas Tidak Tersedia</span>
+        <span style="font-size:11px; color:#d4d4d8; margin-top:3px; text-align:center; line-height:1.35;">File telah terhapus atau tidak tersedia lagi di Google Drive</span>
+      `;
 
       const candidates = getImageCandidates(p, false);
       const img = document.createElement('img');
@@ -1243,20 +1408,37 @@
       img.loading = i < 8 ? 'eager' : 'lazy';
       img.decoding = 'async';
 
-      let attempt = 0;
-      img.onload = () => {
-        card.classList.remove('st-img-error');
-        card.classList.add('st-img-loaded');
-      };
-      img.onerror = () => {
-        attempt++;
-        if (attempt < candidates.length) {
-          img.src = candidates[attempt];
-        } else {
-          card.classList.add('st-img-error');
-        }
-      };
-      img.src = candidates[0] || p.src;
+      if (isMissing) {
+        card.classList.add('st-img-error', 'st-img-missing');
+      } else {
+        let attempt = 0;
+        img.onload = () => {
+          card.classList.remove('st-img-error', 'st-img-missing');
+          card.classList.add('st-img-loaded');
+        };
+        img.onerror = async () => {
+          attempt++;
+          if (attempt < candidates.length) {
+            img.src = candidates[attempt];
+          } else {
+            let isDeleted = false;
+            if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
+              try {
+                const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
+                isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
+              } catch {}
+            }
+            if (isDeleted) {
+              p.fileMissing = true;
+              card.classList.add('st-img-error', 'st-img-missing');
+            } else {
+              card.classList.add('st-img-error');
+              retryWrap.innerHTML = `<span>Gagal memuat pratinjau</span><button type="button" class="st-retry-img-btn" data-i="${i}">↻ Muat ulang</button>`;
+            }
+          }
+        };
+        img.src = candidates[0] || p.src;
+      }
 
       const overlay = document.createElement('div');
       overlay.className = 'st-photo-card__overlay';
@@ -1267,17 +1449,12 @@
       badgeName.className = 'st-badge-name' + ((p.nameMissing || !p.name) ? ' st-badge-name--missing' : '');
       badgeName.style.opacity = '1';
       badgeName.style.bottom = '8px';
+      if (isVideo) badgeName.style.right = '10px';
       badgeName.title = displayLabel;
       badgeName.textContent = displayLabel;
 
-      const zoomBtn = document.createElement('button');
-      zoomBtn.type = 'button';
-      zoomBtn.className = 'st-zoom-btn';
-      zoomBtn.setAttribute('aria-label', isVideo ? 'Putar Video' : 'Perbesar');
-      zoomBtn.tabIndex = -1;
-      zoomBtn.textContent = isVideo ? '▶' : '⤢';
-
       if (isVideo) {
+        card.classList.add('st-photo-card--video');
         const badgeVideo = document.createElement('div');
         badgeVideo.className = 'st-badge-video';
         badgeVideo.textContent = durLabel;
@@ -1285,12 +1462,18 @@
         const playBtn = document.createElement('button');
         playBtn.type = 'button';
         playBtn.className = 'st-play-center-btn';
-        playBtn.setAttribute('aria-label', 'Putar video');
+        playBtn.setAttribute('aria-label', `Putar video ${displayLabel}`);
         playBtn.tabIndex = -1;
-        playBtn.innerHTML = '<svg viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20"/></svg>';
+        playBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>';
 
-        card.append(img, retryWrap, overlay, badgeVideo, playBtn, badgeName, zoomBtn);
+        card.append(img, retryWrap, overlay, badgeVideo, playBtn, badgeName);
       } else {
+        const zoomBtn = document.createElement('button');
+        zoomBtn.type = 'button';
+        zoomBtn.className = 'st-zoom-btn';
+        zoomBtn.setAttribute('aria-label', `Perbesar ${displayLabel}`);
+        zoomBtn.tabIndex = -1;
+        zoomBtn.textContent = '⤢';
         card.append(img, retryWrap, overlay, badgeName, zoomBtn);
       }
 
@@ -1378,7 +1561,20 @@
       const data = await apiFetch(`/editor/galleries/${id}${query}`);
       renderDetailData(id, data);
     } catch (e) {
-      $('st-detailContent').innerHTML = `<div class="st-banner" style="border-color:#ff4d4f; color:#ff4d4f;">Error: ${esc(e.message)}</div>`;
+      console.error('[Editor] Gagal memuat pilihan galeri:', e);
+      const friendlyMsg = (getFriendlyError ? getFriendlyError(e) : null) || 'Terjadi kendala saat memuat berkas pilihan klien. Silakan coba muat ulang.';
+      $('st-detailContent').innerHTML = `
+        <div class="st-banner" style="border-color:#ff4d4f; color:#ff4d4f; flex-direction:column; align-items:flex-start; gap:10px; padding:16px;">
+          <div style="font-weight:600; font-size:14px;">⚠️ Gagal Memuat Pilihan Klien</div>
+          <div style="font-size:13px; line-height:1.5;">${esc(friendlyMsg)}</div>
+          <div style="display:flex; gap:8px; margin-top:4px;">
+            <button type="button" class="st-btn st-btn-primary" id="st-detailRetryBtn" style="height:32px; font-size:13px; padding:0 12px;">↻ Coba Lagi</button>
+            <button type="button" class="st-btn st-btn-outline" id="st-detailCloseBtn" style="height:32px; font-size:13px; padding:0 12px;">Tutup</button>
+          </div>
+        </div>
+      `;
+      if ($('st-detailRetryBtn')) $('st-detailRetryBtn').onclick = () => viewGallery(id, true);
+      if ($('st-detailCloseBtn')) $('st-detailCloseBtn').onclick = () => closeDetailPanel();
     }
   }
 
@@ -1407,6 +1603,7 @@
     if (!list.length) return;
     currentCur = i;
     $('st-lb').classList.add('st-open');
+    document.body.style.overflow = 'hidden';
     showLb();
   }
   window.StudioApp.editorOpenLb = openLb;
@@ -1418,6 +1615,33 @@
     const isVideo = p.mediaType === 'video';
     const lbImg = $('st-lbimg');
     const lbVideo = $('st-lbvideo');
+
+    let missingNotice = $('st-editorLbMissingNotice');
+    if (!missingNotice && $('st-lbContent')) {
+      missingNotice = document.createElement('div');
+      missingNotice.id = 'st-editorLbMissingNotice';
+      missingNotice.style.cssText = 'color:#fbbf24; text-align:center; padding:32px 16px; font-size:16px; font-weight:600; display:none; flex-direction:column; align-items:center; gap:8px;';
+      missingNotice.innerHTML = `
+        <span style="font-size:52px; line-height:1;">⚠️</span>
+        <span style="font-size:18px;">Berkas Tidak Tersedia</span>
+        <span style="font-size:13px; color:rgba(255,255,255,0.7); font-weight:normal;">File telah terhapus atau tidak tersedia lagi di Google Drive</span>
+      `;
+      $('st-lbContent').appendChild(missingNotice);
+    }
+    if (missingNotice) missingNotice.style.display = 'none';
+
+    if (p.fileMissing) {
+      if (lbVideo) { lbVideo.style.display = 'none'; lbVideo.src = ''; }
+      lbImg.style.display = 'none';
+      lbImg.src = '';
+      if (missingNotice) missingNotice.style.display = 'flex';
+      $('st-lbname').textContent = `${p.name || '(berkas)'} (Tidak Tersedia di Drive)`;
+      const dlBtn = $('st-lbDriveBtn');
+      if (dlBtn) dlBtn.style.display = 'none';
+      const lbBtn = $('st-lbSelectToggle');
+      if (lbBtn) lbBtn.style.display = 'none';
+      return;
+    }
 
     if (isVideo) {
       lbImg.style.display = 'none';
@@ -1435,10 +1659,17 @@
       lbImg.referrerPolicy = 'no-referrer';
       const candidates = getImageCandidates(p, true);
       let attempt = 0;
+      lbImg.onload = () => {
+        if (missingNotice) missingNotice.style.display = 'none';
+        lbImg.style.display = 'block';
+      };
       lbImg.onerror = () => {
         attempt++;
         if (attempt < candidates.length) {
           lbImg.src = candidates[attempt];
+        } else {
+          lbImg.style.display = 'none';
+          if (missingNotice) missingNotice.style.display = 'flex';
         }
       };
       lbImg.src = candidates[0] || p.srcLg || p.src;
@@ -1469,7 +1700,12 @@
       lbVideo.src = '';
       lbVideo.style.display = 'none';
     }
+    const missingNotice = $('st-editorLbMissingNotice');
+    if (missingNotice) missingNotice.style.display = 'none';
+    const pickerMissingNotice = $('st-editorPickerLbMissingNotice');
+    if (pickerMissingNotice) pickerMissingNotice.style.display = 'none';
     $('st-lb').classList.remove('st-open');
+    document.body.style.overflow = '';
   }
 
   // ==========================================
@@ -1530,15 +1766,24 @@
       pickerFiltered = [...pickerPhotos];
       renderPickerUI();
     } catch (err) {
+      console.error('[Editor] startManualSelection error:', err);
+      const isFolderDeleted = err.code === 'folder_deleted' || err.status === 410 || /folder.*(terhapus|tidak lagi tersedia)/i.test(err.message || '');
+      const isFolderPrivate = err.code === 'folder_private' || err.status === 403;
+      const displayMsg = isFolderDeleted
+        ? 'Folder Google Drive untuk galeri ini telah terhapus atau berada di tempat sampah.'
+        : isFolderPrivate
+          ? 'Folder Google Drive bersifat privat atau aksesnya dicabut. Pastikan folder dibagikan (Anyone with the link - Viewer).'
+          : ((getFriendlyError ? getFriendlyError(err) : null) || 'Gagal memuat seluruh berkas dari Google Drive.');
       $('st-detailContent').innerHTML = `
-        <div class="st-banner" style="border-color:#ff4d4f; color:#ff4d4f; flex-direction: column; align-items: flex-start; gap: 10px;">
-          <span>❌ Gagal memuat berkas: ${esc(err.message)}</span>
-          <div style="display: flex; gap: 8px;">
-            <button type="button" class="st-btn st-btn-outline" id="st-pickerRetryBtn">↻ Coba Lagi</button>
+        <div class="st-banner" style="border-color:${(isFolderDeleted || isFolderPrivate) ? '#fbbf24' : '#f87171'}; color:${(isFolderDeleted || isFolderPrivate) ? '#fbbf24' : '#fca5a5'}; flex-direction: column; align-items: flex-start; gap: 12px; padding: 18px;">
+          <span style="font-weight: 600;">${(isFolderDeleted || isFolderPrivate) ? '📁' : '❌'} ${esc(displayMsg)}</span>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            ${(isFolderDeleted || isFolderPrivate) ? `<button type="button" class="st-btn st-btn-primary" id="st-pickerChangeFolderBtn">📁 Ganti Folder Sumber</button>` : `<button type="button" class="st-btn st-btn-outline" id="st-pickerRetryBtn">↻ Coba Lagi</button>`}
             <button type="button" class="st-btn st-btn-outline" id="st-pickerFailBackBtn">← Kembali</button>
           </div>
         </div>
       `;
+      if ($('st-pickerChangeFolderBtn')) $('st-pickerChangeFolderBtn').onclick = () => { exitPickerMode(); openManageDialog(id); };
       if ($('st-pickerRetryBtn')) $('st-pickerRetryBtn').onclick = () => startManualSelection(id);
       if ($('st-pickerFailBackBtn')) $('st-pickerFailBackBtn').onclick = () => exitPickerMode();
     }
@@ -1564,9 +1809,9 @@
 
     const filterTabsHtml = pHasVideos ? `
       <div class="st-filter-tabs" id="st-pickerFilterTabs" style="margin-top: 8px;">
-        <button type="button" class="st-filter-tab ${pickerMediaTypeFilter === 'all' ? 'st-filter-tab--active' : ''}" data-filter="all">Semua (${pickerPhotos.length})</button>
-        <button type="button" class="st-filter-tab ${pickerMediaTypeFilter === 'photo' ? 'st-filter-tab--active' : ''}" data-filter="photo">📷 Foto (${pPhotoCount})</button>
-        <button type="button" class="st-filter-tab ${pickerMediaTypeFilter === 'video' ? 'st-filter-tab--active' : ''}" data-filter="video">🎬 Video (${pVideoCount})</button>
+        <button type="button" class="st-filter-tab ${pickerMediaTypeFilter === 'all' ? 'st-active' : ''}" data-filter="all">Semua (${pickerPhotos.length})</button>
+        <button type="button" class="st-filter-tab ${pickerMediaTypeFilter === 'photo' ? 'st-active' : ''}" data-filter="photo">📷 Foto (${pPhotoCount})</button>
+        <button type="button" class="st-filter-tab ${pickerMediaTypeFilter === 'video' ? 'st-active' : ''}" data-filter="video">🎬 Video (${pVideoCount})</button>
       </div>
     ` : '';
 
@@ -1625,7 +1870,7 @@
         btn.onclick = () => {
           pickerMediaTypeFilter = btn.dataset.filter;
           $('st-pickerFilterTabs').querySelectorAll('.st-filter-tab').forEach(b => {
-            b.classList.toggle('st-filter-tab--active', b.dataset.filter === pickerMediaTypeFilter);
+            b.classList.toggle('st-active', b.dataset.filter === pickerMediaTypeFilter);
           });
           applyPickerFilter();
         };
@@ -1710,24 +1955,45 @@
       img.loading = i < 8 ? 'eager' : 'lazy';
       img.decoding = 'async';
 
-      let attempt = 0;
-      img.onload = () => {
-        card.classList.remove('st-img-error');
-        card.classList.add('st-img-loaded');
-      };
-      img.onerror = () => {
-        attempt++;
-        if (attempt < candidates.length) {
-          img.src = candidates[attempt];
-        } else {
-          card.classList.add('st-img-error');
-        }
-      };
-      img.src = candidates[0] || p.src;
-
+      const isMissing = Boolean(p.fileMissing);
       const retryWrap = document.createElement('div');
       retryWrap.className = 'st-img-retry-wrap';
-      retryWrap.innerHTML = `<span>Gagal memuat pratinjau</span><button type="button" class="st-retry-img-btn" data-i="${i}">↻ Muat ulang</button>`;
+      retryWrap.innerHTML = `
+        <span style="color:#fbbf24; font-weight:600; font-size:13px; line-height:1.3;">Berkas Tidak Tersedia</span>
+        <span style="font-size:11px; color:#d4d4d8; margin-top:3px; text-align:center; line-height:1.35;">File telah terhapus atau tidak tersedia lagi di Google Drive</span>
+      `;
+
+      if (isMissing) {
+        card.classList.add('st-img-error', 'st-img-missing');
+      } else {
+        let attempt = 0;
+        img.onload = () => {
+          card.classList.remove('st-img-error', 'st-img-missing');
+          card.classList.add('st-img-loaded');
+        };
+        img.onerror = async () => {
+          attempt++;
+          if (attempt < candidates.length) {
+            img.src = candidates[attempt];
+          } else {
+            let isDeleted = false;
+            if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
+              try {
+                const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
+                isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
+              } catch {}
+            }
+            if (isDeleted) {
+              p.fileMissing = true;
+              card.classList.add('st-img-error', 'st-img-missing');
+            } else {
+              card.classList.add('st-img-error');
+              retryWrap.innerHTML = `<span>Gagal memuat pratinjau</span><button type="button" class="st-retry-img-btn" data-i="${i}">↻ Muat ulang</button>`;
+            }
+          }
+        };
+        img.src = candidates[0] || p.src;
+      }
 
       const overlay = document.createElement('div');
       overlay.className = 'st-photo-card__overlay';
@@ -1742,17 +2008,10 @@
       badgeName.title = displayLabel;
       badgeName.textContent = displayLabel;
 
-      const zoomBtn = document.createElement('button');
-      zoomBtn.type = 'button';
-      zoomBtn.className = 'st-zoom-btn';
-      zoomBtn.setAttribute('aria-label', isVideo ? 'Putar Video' : 'Perbesar');
-      zoomBtn.textContent = isVideo ? '▶' : '⤢';
-      zoomBtn.onclick = (e) => {
-        e.stopPropagation();
-        openPickerLb(i);
-      };
-
       if (isVideo) {
+        card.classList.add('st-photo-card--video');
+        badgeName.style.right = '10px';
+
         const badgeVideo = document.createElement('div');
         badgeVideo.className = 'st-badge-video';
         badgeVideo.textContent = durLabel;
@@ -1767,8 +2026,18 @@
           openPickerLb(i);
         };
 
-        card.append(img, retryWrap, overlay, badgeVideo, playBtn, checkBadge, badgeName, zoomBtn);
+        card.append(img, retryWrap, overlay, badgeVideo, playBtn, checkBadge, badgeName);
       } else {
+        const zoomBtn = document.createElement('button');
+        zoomBtn.type = 'button';
+        zoomBtn.className = 'st-zoom-btn';
+        zoomBtn.setAttribute('aria-label', 'Perbesar foto');
+        zoomBtn.textContent = '⤢';
+        zoomBtn.onclick = (e) => {
+          e.stopPropagation();
+          openPickerLb(i);
+        };
+
         card.append(img, retryWrap, overlay, checkBadge, badgeName, zoomBtn);
       }
 
@@ -2022,6 +2291,7 @@
     if (!pickerFiltered.length) return;
     currentCur = i;
     $('st-lb').classList.add('st-open');
+    document.body.style.overflow = 'hidden';
     showPickerLb();
   }
 
@@ -2031,6 +2301,47 @@
     const isVideo = p.mediaType === 'video';
     const lbImg = $('st-lbimg');
     const lbVideo = $('st-lbvideo');
+
+    let missingNotice = $('st-editorPickerLbMissingNotice');
+    if (!missingNotice && $('st-lbContent')) {
+      missingNotice = document.createElement('div');
+      missingNotice.id = 'st-editorPickerLbMissingNotice';
+      missingNotice.style.cssText = 'color:#fbbf24; text-align:center; padding:32px 16px; font-size:16px; font-weight:600; display:none; flex-direction:column; align-items:center; gap:8px;';
+      missingNotice.innerHTML = `
+        <span style="font-size:52px; line-height:1;">⚠️</span>
+        <span style="font-size:18px;">Berkas Tidak Tersedia</span>
+        <span style="font-size:13px; color:rgba(255,255,255,0.75); font-weight:normal;">File telah terhapus atau tidak tersedia lagi di Google Drive</span>
+      `;
+      $('st-lbContent').appendChild(missingNotice);
+    }
+    if (missingNotice) missingNotice.style.display = 'none';
+
+    const displayLabel = p.name || '(nama belum tersedia)';
+    lbImg.alt = displayLabel;
+    $('st-lbname').textContent = `${displayLabel} (${currentCur + 1} / ${pickerFiltered.length})`;
+
+    const dlBtn = $('st-lbDriveBtn');
+    const lbBtn = $('st-lbSelectToggle');
+
+    if (p.fileMissing) {
+      if (lbVideo) { lbVideo.style.display = 'none'; lbVideo.src = ''; }
+      lbImg.style.display = 'none';
+      lbImg.src = '';
+      if (missingNotice) missingNotice.style.display = 'flex';
+      if (dlBtn) dlBtn.style.display = 'none';
+      if (lbBtn) {
+        lbBtn.style.display = 'inline-flex';
+        const isSel = pickerSelected.has(p.id);
+        lbBtn.classList.toggle('st-selected', isSel);
+        lbBtn.textContent = isSel ? '✓ Terpilih (Hapus Pilihan)' : 'Tidak Tersedia';
+        lbBtn.disabled = !isSel;
+        lbBtn.onclick = () => {
+          if (pickerSelected.has(p.id)) togglePickerSelect(p.id);
+        };
+      }
+      return;
+    }
+    if (lbBtn) lbBtn.disabled = false;
 
     if (isVideo) {
       lbImg.style.display = 'none';
@@ -2048,20 +2359,22 @@
       lbImg.referrerPolicy = 'no-referrer';
       const candidates = getImageCandidates(p, true);
       let attempt = 0;
+      lbImg.onload = () => {
+        if (missingNotice) missingNotice.style.display = 'none';
+        lbImg.style.display = 'block';
+      };
       lbImg.onerror = () => {
         attempt++;
         if (attempt < candidates.length) {
           lbImg.src = candidates[attempt];
+        } else {
+          lbImg.style.display = 'none';
+          if (missingNotice) missingNotice.style.display = 'flex';
         }
       };
       lbImg.src = candidates[0] || p.srcLg || p.src;
     }
 
-    const displayLabel = p.name || '(nama belum tersedia)';
-    lbImg.alt = displayLabel;
-    $('st-lbname').textContent = `${displayLabel} (${currentCur + 1} / ${pickerFiltered.length})`;
-
-    const dlBtn = $('st-lbDriveBtn');
     if (dlBtn) {
       if (String(p.id).startsWith('demo')) {
         dlBtn.style.display = 'none';
@@ -2072,7 +2385,6 @@
       }
     }
 
-    const lbBtn = $('st-lbSelectToggle');
     if (lbBtn) {
       lbBtn.style.display = 'inline-flex';
       const isSel = pickerSelected.has(p.id);
@@ -2100,6 +2412,14 @@
   }
 
   function bindEvents() {
+    if ($('st-logoutBtn')) {
+      $('st-logoutBtn').onclick = () => {
+        clearEditorKey();
+        toast('Sesi editor dikunci');
+        renderLoginScreen();
+      };
+    }
+
     $('st-refreshBtn').onclick = () => {
       toast('Memuat ulang daftar galeri...');
       loadGalleries();
@@ -2247,6 +2567,7 @@
         if ($('st-importFileInput')) $('st-importFileInput').value = '';
         if ($('st-importPreview')) {
           $('st-importPreview').style.display = 'none';
+          $('st-importPreview').className = 'st-backup-preview';
           $('st-importPreview').innerHTML = '';
         }
         if ($('st-importSubmitBtn')) $('st-importSubmitBtn').disabled = true;
@@ -2294,6 +2615,7 @@
         if (!file) {
           parsedImportData = null;
           preview.style.display = 'none';
+          preview.className = 'st-backup-preview';
           submitBtn.disabled = true;
           return;
         }
@@ -2317,9 +2639,10 @@
             }
 
             parsedImportData = parsed;
+            preview.className = 'st-backup-preview st-backup-preview--valid';
             preview.style.display = 'block';
             preview.innerHTML = `
-              <div style="font-weight: 600; color: #166534; margin-bottom: 2px;">✅ File JSON Valid</div>
+              <div style="font-weight: 600; color: #4ade80; margin-bottom: 4px;">✅ File JSON Valid</div>
               <div>Nama: <code>${esc(file.name)}</code> (${(file.size / 1024).toFixed(1)} KB)</div>
               <div>Jumlah Galeri Terdeteksi: <strong>${gCount}</strong> galeri</div>
               ${hasSettings ? '<div>Pengaturan: Termasuk nomor WA / konfigurasi</div>' : ''}
@@ -2328,8 +2651,9 @@
             submitBtn.disabled = false;
           } catch (err) {
             parsedImportData = null;
+            preview.className = 'st-backup-preview st-backup-preview--error';
             preview.style.display = 'block';
-            preview.innerHTML = `<div style="color: #dc2626; font-weight: 600;">❌ File tidak valid: ${esc(err.message)}</div>`;
+            preview.innerHTML = `<div style="color: #fca5a5; font-weight: 600;">❌ File tidak valid: ${esc(err.message)}</div>`;
             submitBtn.disabled = true;
           }
         };
@@ -2447,10 +2771,14 @@
       if (e.key === 'Escape') closeLb();
     });
 
-    // Delegation on detail grid
-    const editorGrid = $('st-editorGrid');
-    if (editorGrid) {
-      editorGrid.onclick = (e) => {
+    // Delegation on persistent detail container (#st-editorGrid is injected dynamically)
+    const detailContainer = $('st-detailContent');
+    if (detailContainer) {
+      detailContainer.addEventListener('click', (e) => {
+        if (isPickerMode) return;
+        const gridEl = e.target.closest('#st-editorGrid');
+        if (!gridEl) return;
+
         const retryBtn = e.target.closest('.st-retry-img-btn');
         if (retryBtn) {
           e.stopPropagation();
@@ -2459,15 +2787,31 @@
           const p = activeEditorFilterList[idx] || currentPhotos[idx];
           const img = card.querySelector('img');
           if (img && p) {
-            card.classList.remove('st-img-error');
+            card.classList.remove('st-img-error', 'st-img-missing');
             const candidates = getImageCandidates(p, false);
             let attempt = 0;
-            img.onerror = () => {
+            img.onerror = async () => {
               attempt++;
               if (attempt < candidates.length) {
                 img.src = candidates[attempt] + (candidates[attempt].includes('?') ? '&' : '?') + '_t=' + Date.now();
               } else {
-                card.classList.add('st-img-error');
+                let isDeleted = false;
+                if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
+                  try {
+                    const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
+                    isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
+                  } catch {}
+                }
+                if (isDeleted) {
+                  p.fileMissing = true;
+                  const wrap = card.querySelector('.st-img-retry-wrap');
+                  if (wrap) {
+                    wrap.innerHTML = `<span style="color:#fbbf24; font-weight:600; font-size:13px; line-height:1.3;">Berkas Tidak Tersedia</span><span style="font-size:11px; color:#d4d4d8; margin-top:3px; text-align:center; line-height:1.35;">File telah terhapus atau tidak tersedia lagi di Google Drive</span>`;
+                  }
+                  card.classList.add('st-img-error', 'st-img-missing');
+                } else {
+                  card.classList.add('st-img-error');
+                }
               }
             };
             const first = candidates[0] || p.src;
@@ -2478,10 +2822,64 @@
 
         const card = e.target.closest('.st-photo-card');
         if (card) {
-          openLb(parseInt(card.dataset.i, 10));
+          const idx = parseInt(card.dataset.i, 10);
+          if (!Number.isNaN(idx)) openLb(idx);
         }
-      };
+      });
+
+      detailContainer.addEventListener('keydown', (e) => {
+        if (isPickerMode) return;
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const card = e.target.closest('#st-editorGrid .st-photo-card');
+        if (!card || e.target.closest('button')) return;
+        e.preventDefault();
+        const idx = parseInt(card.dataset.i, 10);
+        if (!Number.isNaN(idx)) openLb(idx);
+      });
     }
+
+    // Delegation on picker grid (manual select modal)
+    document.addEventListener('click', (e) => {
+      const retryBtn = e.target.closest('.st-retry-img-btn');
+      if (retryBtn && retryBtn.closest('#st-pickerGrid')) {
+        e.stopPropagation();
+        const card = retryBtn.closest('.st-photo-card');
+        const idx = parseInt(card.dataset.i, 10);
+        const p = pickerFiltered[idx] || pickerPhotos[idx];
+        const img = card.querySelector('img');
+        if (img && p) {
+          card.classList.remove('st-img-error', 'st-img-missing');
+          const candidates = getImageCandidates(p, false);
+          let attempt = 0;
+          img.onerror = async () => {
+            attempt++;
+            if (attempt < candidates.length) {
+              img.src = candidates[attempt] + (candidates[attempt].includes('?') ? '&' : '?') + '_t=' + Date.now();
+            } else {
+              let isDeleted = false;
+              if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
+                try {
+                  const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
+                  isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
+                } catch {}
+              }
+              if (isDeleted) {
+                p.fileMissing = true;
+                const wrap = card.querySelector('.st-img-retry-wrap');
+                if (wrap) {
+                  wrap.innerHTML = `<span style="color:#fbbf24; font-weight:600; font-size:13px; line-height:1.3;">Berkas Tidak Tersedia</span><span style="font-size:11px; color:#d4d4d8; margin-top:3px; text-align:center; line-height:1.35;">File telah terhapus atau tidak tersedia lagi di Google Drive</span>`;
+                }
+                card.classList.add('st-img-error', 'st-img-missing');
+              } else {
+                card.classList.add('st-img-error');
+              }
+            }
+          };
+          const first = candidates[0] || p.src;
+          img.src = first + (first.includes('?') ? '&' : '?') + '_t=' + Date.now();
+        }
+      }
+    });
   }
 
   init();

@@ -4,10 +4,10 @@
   "cleanUrls": true,
   "functions": {
     "server.js": {
-      "includeFiles": "{data,public}/**"
+      "includeFiles": "public/**"
     },
     "api/index.js": {
-      "includeFiles": "{data,public}/**"
+      "includeFiles": "public/**"
     }
   },
   "rewrites": [

@@ -10,5 +10,10 @@ Thumbs.db
 *.log
 .vercel/
 
-# Cache lokal
+# Cache & Data Lokal Sensitif
 data/thumb-cache/
+studiolog
+node_modules.zip
+data/galleries.json
+data/settings.json
+data/files_cache.json

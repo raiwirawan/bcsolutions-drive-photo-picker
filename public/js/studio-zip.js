@@ -221,6 +221,7 @@
 
     // Concurrency worker queue
     let queueIndex = 0;
+    const missingEntries = [];
     async function worker() {
       while (queueIndex < preparedPhotos.length) {
         if (signal && signal.aborted) throw new Error('Pengunduhan dibatalkan oleh pengguna.');
@@ -262,8 +263,8 @@
         }
 
         if (!arrayBuffer) {
-          console.warn(`[StudioZip] Gagal memuat foto ${item.cleanName}:`, lastErr?.message || 'Error CDN');
-          // If a photo completely fails to fetch from CDN, create placeholder or skip
+          console.warn(`[StudioZip] Berkas tidak dapat dimuat (terhapus di Drive): ${item.cleanName}`, lastErr?.message || 'Error CDN');
+          missingEntries.push(item.cleanName);
           continue;
         }
 
@@ -295,7 +296,32 @@
     if (signal && signal.aborted) throw new Error('Pengunduhan dibatalkan oleh pengguna.');
 
     if (downloadedEntries.length === 0 && photoList.length > 0) {
-      throw new Error('Gagal mengunduh foto dari Google Drive CDN. Periksa izin akses folder atau koneksi internet.');
+      throw new Error('Semua foto pilihan tidak dapat diunduh karena telah terhapus dari Google Drive atau tidak dapat diakses.');
+    }
+
+    const encoder = new TextEncoder();
+
+    if (missingEntries.length > 0) {
+      const missingReportText = [
+        '================================================================',
+        'LAPORAN BERKAS TIDAK TERSEDIA / TERHAPUS DARI GOOGLE DRIVE',
+        '================================================================',
+        `Galeri        : ${title}`,
+        `Waktu Unduh   : ${new Date().toLocaleString('id-ID')}`,
+        `Total Berkas  : ${missingEntries.length} berkas tidak ditemukan di Google Drive`,
+        '',
+        'Berikut rincian berkas yang telah terhapus atau tidak ditemukan:',
+        ...missingEntries.map((name, idx) => `${idx + 1}. ${name}`),
+        '',
+        'Catatan: Berkas di atas dilewati secara otomatis agar unduhan',
+        'foto yang masih aktif di Drive tetap berhasil dikemas ke dalam ZIP.',
+        '================================================================'
+      ].join('\n');
+
+      downloadedEntries.push({
+        name: '_daftar_berkas_terhapus.txt',
+        data: encoder.encode(missingReportText).buffer
+      });
     }
 
     // Add info_klien.txt manifest inside zip
@@ -320,7 +346,6 @@
       'Dibuat oleh Studio Photo Picker'
     ].filter(Boolean).join('\n');
 
-    const encoder = new TextEncoder();
     downloadedEntries.push({
       name: 'ringkasan_pilihan.txt',
       data: encoder.encode(manifestText).buffer
@@ -389,7 +414,9 @@
     triggerBlobDownload(zipBlob, zipName);
     return {
       success: true,
-      count: downloadedEntries.length - 1, // minus manifest
+      count: completedCount,
+      missingCount: missingEntries.length,
+      missingFiles: missingEntries,
       totalBytes: totalLoadedBytes,
       zipName
     };
