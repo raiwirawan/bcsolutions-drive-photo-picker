@@ -29,41 +29,72 @@
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   }
 
-  function getEditorKey() {
+  function scrubLegacyKeysAndUrl() {
+    try { localStorage.removeItem('st_editor_key'); } catch {}
+    try { sessionStorage.removeItem('st_editor_key'); } catch {}
     try {
       const url = new URL(window.location.href);
-      const key = url.searchParams.get('key');
-      if (key) {
-        localStorage.setItem('st_editor_key', key);
-        sessionStorage.setItem('st_editor_key', key);
+      if (url.searchParams.has('key') || url.searchParams.has('editor_key')) {
         url.searchParams.delete('key');
+        url.searchParams.delete('editor_key');
         window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
       }
-    } catch (e) {}
+    } catch {}
+  }
+
+  async function checkEditorProxyDeleted(p) {
+    if (!p || String(p.id).startsWith('demo')) return false;
+    const proxyUrl = p.proxyThumbUrl || [p.src, ...(Array.isArray(p.fallbacks) ? p.fallbacks : [])].find(u => u && u.includes('/api/thumb')) || '';
+    if (!proxyUrl) return false;
     try {
-      return localStorage.getItem('st_editor_key') || sessionStorage.getItem('st_editor_key') || '';
+      const headResp = await fetch(proxyUrl, { method: 'HEAD', cache: 'no-store' });
+      return headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
     } catch {
-      return '';
+      return false;
     }
   }
 
-  function clearEditorKey() {
-    try { localStorage.removeItem('st_editor_key'); } catch {}
-    try { sessionStorage.removeItem('st_editor_key'); } catch {}
+  function bindEditorLbDownload(p, isVideo) {
+    const dlBtn = $('st-lbDriveBtn');
+    if (!dlBtn) return;
+    if (String(p.id).startsWith('demo') || p.fileMissing) {
+      dlBtn.style.display = 'none';
+      dlBtn.onclick = null;
+      return;
+    }
+    const baseLabel = isVideo ? '⬇ Unduh Video' : '⬇ Unduh Asli';
+    dlBtn.style.display = 'inline-flex';
+    dlBtn.disabled = false;
+    dlBtn.textContent = baseLabel;
+    dlBtn.onclick = async () => {
+      if (!window.StudioZip) return;
+      dlBtn.disabled = true;
+      try {
+        await window.StudioZip.downloadSingleFile(p, {
+          onProgress: (prog) => {
+            if (prog && prog.statusText) dlBtn.textContent = prog.statusText;
+          }
+        });
+        toast(`Mengunduh ${p.name || 'berkas'}...`, 'success');
+      } catch (err) {
+        toast(err.message || 'Gagal mengunduh berkas', 'error');
+      } finally {
+        setTimeout(() => {
+          dlBtn.disabled = false;
+          dlBtn.textContent = baseLabel;
+        }, 1400);
+      }
+    };
   }
 
   async function init() {
-    const key = getEditorKey();
-    if (!key) {
-      return renderLoginScreen();
-    }
+    scrubLegacyKeysAndUrl();
 
     try {
       await apiFetch('/editor/session');
     } catch (err) {
       if (err.status === 401) {
-        clearEditorKey();
-        return renderLoginScreen('Kunci editor tidak valid atau sudah diganti. Silakan masukkan kunci terbaru.');
+        return renderLoginScreen('Sesi telah berakhir. Silakan masukkan kunci editor kembali.');
       }
       if (err.status === 429) {
         return renderLoginScreen(err.message);
@@ -132,13 +163,13 @@
           btn.textContent = 'Memverifikasi...';
         }
         try {
-          localStorage.setItem('st_editor_key', entered);
-          sessionStorage.setItem('st_editor_key', entered);
-          await apiFetch('/editor/session');
+          await apiFetch('/editor/login', {
+            method: 'POST',
+            body: JSON.stringify({ key: entered })
+          });
           toast('Berhasil masuk ke Dashboard Editor', 'success');
           await init();
         } catch (err) {
-          clearEditorKey();
           renderLoginScreen(err.message || 'Kunci akses tidak valid.');
         }
       };
@@ -274,6 +305,13 @@
             <span aria-hidden="true">💍</span>
             <div><strong>Mode Wedding:</strong> Kuota pemilihan foto &amp; video otomatis <strong>Unlimited (Tanpa Batas)</strong>.</div>
           </div>
+          <label class="st-checkbox-card" for="st-mAllowDownload">
+            <input type="checkbox" id="st-mAllowDownload">
+            <span>
+              <strong>Izinkan klien mengunduh berkas di halaman pemilihan</strong>
+              <small class="st-text-muted" style="display:block; margin-top:2px;">Jika nonaktif, klien hanya dapat melihat pratinjau mentah dan baru bisa mengunduh di halaman Hasil Edit.</small>
+            </span>
+          </label>
           <div id="st-mTokenSection" class="st-form-group" style="display: none; padding-top: 8px; border-top: 1px solid var(--st-border);">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
               <small class="st-text-muted">Jika link klien bocor, Anda dapat mereset token link klien:</small>
@@ -378,7 +416,7 @@
           <span id="st-lbname" style="font-weight: 600;"></span>
           <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
             <button type="button" id="st-lbSelectToggle" class="st-lb-select-btn" style="display: none;">✓ Pilih Berkas</button>
-            <a id="st-lbDriveBtn" href="#" target="_blank" rel="noopener noreferrer" class="st-btn st-btn-outline" style="height: 36px; font-size: 14px;">📥 Unduh Asli</a>
+            <button type="button" id="st-lbDriveBtn" class="st-btn st-btn-outline" style="height: 36px; font-size: 14px;">⬇ Unduh Asli</button>
           </div>
         </div>
       </div>
@@ -442,11 +480,7 @@
         if (!ok) return;
         try {
           const resRotate = await apiFetch('/editor/key/rotate', { method: 'POST' });
-          if (resRotate.key) {
-            localStorage.setItem('st_editor_key', resRotate.key);
-            sessionStorage.setItem('st_editor_key', resRotate.key);
-          }
-          toast('Kunci berhasil dirotasi. Silakan salin link yang baru.', 'success');
+          toast('Kunci berhasil dirotasi. Sesi aktif Anda telah diperbarui otomatis.', 'success');
           loadAdminPanel();
         } catch (e) {
           toast(e.message, 'error');
@@ -491,8 +525,7 @@
       renderGalleries();
     } catch (e) {
       if (e.status === 401) {
-        clearEditorKey();
-        renderLoginScreen('Kunci editor tidak valid atau telah dirotasi oleh Admin. Silakan masukkan kunci terbaru.');
+        renderLoginScreen('Sesi editor tidak valid atau kunci telah dirotasi oleh Admin. Silakan masukkan kunci terbaru.');
         return;
       }
       if (!isBackground && $('st-clientsList')) {
@@ -611,11 +644,17 @@
         $('st-mResultLink').value = `https://drive.google.com/drive/folders/${g.result_folder_id}`;
         $('st-mResultLinkResult').innerHTML = `✅ ID Folder: <strong>${esc(g.result_folder_id)}</strong>`;
       }
+      if ($('st-mAllowDownload')) {
+        $('st-mAllowDownload').checked = Boolean(g.allow_client_download);
+      }
     } else {
       $('st-manageTitle').textContent = isWedding ? 'Buat Galeri Wedding Baru' : 'Buat Galeri Baru';
       $('st-mId').value = '';
       $('st-mName').value = '';
       $('st-mLimit').value = 0;
+      if ($('st-mAllowDownload')) {
+        $('st-mAllowDownload').checked = isWedding;
+      }
       $('st-mDeleteBtn').style.display = 'none';
       $('st-mTokenSection').style.display = 'none';
     }
@@ -874,15 +913,18 @@
 
       ${videoItems.length > 0 ? `
         <div style="margin-top: 14px; padding: 12px; background: var(--st-surface); border: 1px solid var(--st-border); border-radius: var(--st-radius-md);">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
-            <strong style="font-size: 13px;">🎬 Berkas Video (${videoItems.length}):</strong>
-            <small class="st-text-muted">Unduh langsung tanpa membebani browser</small>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
+            <div>
+              <strong style="font-size: 13px;">🎬 Berkas Video (${videoItems.length}):</strong>
+              <small class="st-text-muted" style="display:block;">Unduh langsung dari Google Drive tanpa membebani browser</small>
+            </div>
+            <button type="button" class="st-btn st-btn-outline" id="st-dlAllVideosBtn" style="height: 32px; font-size: 12px; padding: 0 12px;">⬇ Unduh Semua Video</button>
           </div>
           <div style="display: flex; flex-direction: column; gap: 6px; max-height: 140px; overflow-y: auto;">
-            ${videoItems.map(v => `
+            ${videoItems.map((v, idx) => `
               <div style="display: flex; justify-content: space-between; align-items: center; font-size: 13px; padding: 4px 0; border-bottom: 1px solid var(--st-border);">
                 <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;" title="${esc(v.name)}">${esc(v.name)}</span>
-                <a href="${v.downloadUrl || `https://drive.google.com/uc?export=download&id=${encodeURIComponent(v.id)}`}" target="_blank" rel="noopener noreferrer" class="st-btn st-btn-outline" style="height: 28px; font-size: 12px; padding: 0 10px;">📥 Unduh Video</a>
+                <button type="button" class="st-btn st-btn-outline st-ed-single-vid" data-vidx="${idx}" style="height: 28px; font-size: 12px; padding: 0 10px;">⬇ Unduh</button>
               </div>
             `).join('')}
           </div>
@@ -909,6 +951,31 @@
     `;
 
     let isDownloading = false;
+    const progressSection = $('st-dlProgressSection');
+    const progressFill = $('st-dlProgressFill');
+    const statusMain = $('st-dlStatusMain');
+    const statusPercent = $('st-dlStatusPercent');
+    const statusSub = $('st-dlStatusSub');
+    const closeBtn = $('st-dlCloseBtn');
+    const startZipBtn = $('st-dlStartZipBtn');
+    const directBtn = $('st-dlDirectBtn');
+    const allVideosBtn = $('st-dlAllVideosBtn');
+
+    dlg.querySelectorAll('.st-ed-single-vid').forEach(btn => {
+      btn.onclick = async () => {
+        const v = videoItems[parseInt(btn.dataset.vidx, 10)];
+        if (!v || !window.StudioZip) return;
+        btn.disabled = true;
+        try {
+          await window.StudioZip.downloadSingleFile(v, {});
+          toast(`Mengunduh video ${v.name || ''}...`, 'success');
+        } catch (err) {
+          toast(err.message || 'Gagal mengunduh video', 'error');
+        } finally {
+          setTimeout(() => { btn.disabled = false; }, 1200);
+        }
+      };
+    });
 
     const cancelOrClose = () => {
       if (isDownloading && downloadAbortCtrl) {
@@ -930,7 +997,7 @@
 
     closeBtn.onclick = cancelOrClose;
 
-    const runDownload = async (isZip) => {
+    const runDownload = async (modeType) => {
       if (!window.StudioZip) {
         toast('Modul pengunduh ZIP belum siap. Silakan muat ulang halaman.', 'error');
         return;
@@ -939,18 +1006,20 @@
       isDownloading = true;
       downloadAbortCtrl = new AbortController();
       progressSection.style.display = 'flex';
-      startZipBtn.style.display = 'none';
-      directBtn.style.display = 'none';
+      if (startZipBtn) startZipBtn.style.display = 'none';
+      if (directBtn) directBtn.style.display = 'none';
+      if (allVideosBtn) allVideosBtn.style.display = 'none';
       closeBtn.textContent = '✕ Batalkan';
       closeBtn.classList.remove('st-btn-outline');
       closeBtn.classList.add('st-btn-secondary');
 
       try {
-        if (isZip) {
+        if (modeType === 'zip') {
           const zipRes = await window.StudioZip.downloadGalleryZip({
             title,
             note,
             photos: photosToDownload,
+            role: 'editor',
             signal: downloadAbortCtrl.signal,
             concurrency: 3,
             onProgress: (p) => {
@@ -959,7 +1028,8 @@
               if (p.phase === 'downloading') {
                 statusMain.textContent = `Mengunduh berkas ${p.current} dari ${p.total}`;
                 const sizeStr = p.loadedBytes ? ` (${window.StudioZip.formatBytes(p.loadedBytes)})` : '';
-                statusSub.textContent = `Berkas: ${p.currentName}${sizeStr}`;
+                const speedStr = p.speedBps ? ` · ${window.StudioZip.formatBytes(p.speedBps)}/dtk` : '';
+                statusSub.textContent = `Berkas: ${p.currentName}${sizeStr}${speedStr}`;
               } else if (p.phase === 'packing') {
                 statusMain.textContent = 'Mengompresi arsip ZIP di memori browser...';
                 statusSub.textContent = p.currentName || 'Hampir selesai';
@@ -980,14 +1050,31 @@
               hint: 'Daftar lengkap berkas yang dilewati juga disertakan di file _daftar_berkas_terhapus.txt di dalam arsip ZIP.',
               primaryText: 'Mengerti'
             });
+          } else if (zipRes && zipRes.zipNames && zipRes.zipNames.length > 1) {
+            toast(`Selesai! ${zipRes.zipNames.length} arsip ZIP berhasil diunduh.`, 'success');
           } else {
             toast('Berhasil mengunduh paket ZIP!', 'success');
           }
+        } else if (modeType === 'videos') {
+          await window.StudioZip.downloadVideosQueue({
+            videos: videoItems,
+            signal: downloadAbortCtrl.signal,
+            onProgress: (p) => {
+              progressFill.style.width = `${p.percent}%`;
+              statusPercent.textContent = `${p.percent}%`;
+              statusMain.textContent = p.phase === 'complete'
+                ? 'Semua Video Mulai Diunduh!'
+                : `Mengunduh video ${p.current} dari ${p.total}`;
+              statusSub.textContent = p.currentName;
+            }
+          });
+          progressFill.classList.remove('st-progress-fill--active');
+          toast(`${videoItems.length} video mulai diunduh dari Google Drive.`, 'success');
         } else {
           await window.StudioZip.downloadFilesDirect({
-            photos: photosToDownload,
+            photos: photoItems.length ? photoItems : photosToDownload,
             signal: downloadAbortCtrl.signal,
-            delayMs: 350,
+            delayMs: 550,
             onProgress: (p) => {
               progressFill.style.width = `${p.percent}%`;
               statusPercent.textContent = `${p.percent}%`;
@@ -1020,11 +1107,12 @@
       }
     };
 
-    startZipBtn.onclick = () => runDownload(true);
-    directBtn.onclick = () => runDownload(false);
+    if (startZipBtn) startZipBtn.onclick = () => runDownload('zip');
+    if (directBtn) directBtn.onclick = () => runDownload('direct');
+    if (allVideosBtn) allVideosBtn.onclick = () => runDownload('videos');
 
     if (initialMode === 'zip_auto') {
-      runDownload(true);
+      runDownload('zip');
     }
   }
 
@@ -1421,13 +1509,7 @@
           if (attempt < candidates.length) {
             img.src = candidates[attempt];
           } else {
-            let isDeleted = false;
-            if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
-              try {
-                const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
-                isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
-              } catch {}
-            }
+            const isDeleted = await checkEditorProxyDeleted(p);
             if (isDeleted) {
               p.fileMissing = true;
               card.classList.add('st-img-error', 'st-img-missing');
@@ -1679,16 +1761,7 @@
     lbImg.alt = displayLabel;
     $('st-lbname').textContent = `${displayLabel} (${currentCur + 1} / ${list.length})`;
 
-    const dlBtn = $('st-lbDriveBtn');
-    if (dlBtn) {
-      if (String(p.id).startsWith('demo')) {
-        dlBtn.style.display = 'none';
-      } else {
-        dlBtn.style.display = 'inline-flex';
-        dlBtn.textContent = isVideo ? '📥 Unduh Video' : '📥 Unduh Asli';
-        dlBtn.href = p.downloadUrl || `https://drive.google.com/uc?export=download&id=${encodeURIComponent(p.id)}`;
-      }
-    }
+    bindEditorLbDownload(p, isVideo);
 
     const lbBtn = $('st-lbSelectToggle');
     if (lbBtn) lbBtn.style.display = 'none';
@@ -1976,13 +2049,7 @@
           if (attempt < candidates.length) {
             img.src = candidates[attempt];
           } else {
-            let isDeleted = false;
-            if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
-              try {
-                const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
-                isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
-              } catch {}
-            }
+            const isDeleted = await checkEditorProxyDeleted(p);
             if (isDeleted) {
               p.fileMissing = true;
               card.classList.add('st-img-error', 'st-img-missing');
@@ -2413,10 +2480,13 @@
 
   function bindEvents() {
     if ($('st-logoutBtn')) {
-      $('st-logoutBtn').onclick = () => {
-        clearEditorKey();
+      $('st-logoutBtn').onclick = async () => {
+        try {
+          await apiFetch('/editor/logout', { method: 'POST' });
+        } catch {}
+        scrubLegacyKeysAndUrl();
         toast('Sesi editor dikunci');
-        renderLoginScreen();
+        window.location.reload();
       };
     }
 
@@ -2485,7 +2555,15 @@
           folder_id: validatedFolderId,
           source_folder_id: validatedFolderId,
           result_folder_id: validatedResultFolderId,
+          allow_client_download: Boolean($('st-mAllowDownload') && $('st-mAllowDownload').checked),
           category: currentCategory
+        };
+
+        const submitGalleryPayload = async (payload) => {
+          if (id) {
+            return await apiFetch(`/editor/galleries/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+          }
+          return await apiFetch('/editor/galleries', { method: 'POST', body: JSON.stringify(payload) });
         };
 
         if (id) {
@@ -2502,13 +2580,33 @@
               return;
             }
           }
-          await apiFetch(`/editor/galleries/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
+        }
+
+        let saveRes = null;
+        try {
+          saveRes = await submitGalleryPayload(body);
+        } catch (saveErr) {
+          if (saveErr.code === 'folder_in_use' || saveErr.status === 409) {
+            const useDup = await confirmDialog({
+              title: 'Folder Drive Sudah Digunakan Galeri Lain',
+              message: (saveErr.message || 'Folder ini sudah terpasang di galeri lain.') + ' Tetap gunakan folder yang sama untuk galeri ini?',
+              confirmText: 'Tetap Gunakan',
+              cancelText: 'Ganti Folder',
+              variant: 'warning'
+            });
+            if (!useDup) return;
+            saveRes = await submitGalleryPayload({ ...body, allow_duplicate_folder: true });
+          } else {
+            throw saveErr;
+          }
+        }
+
+        if (id) {
           toast('Galeri berhasil disimpan', 'success');
         } else {
-          const createRes = await apiFetch('/editor/galleries', { method: 'POST', body: JSON.stringify(body) });
           closeDialog('st-manageDlg');
           await loadGalleries();
-          const newLink = toAbsoluteUrl(createRes?.link);
+          const newLink = toAbsoluteUrl(saveRes?.link);
           if (newLink) {
             await copyText(newLink, 'Galeri dibuat & link klien langsung disalin!');
           } else {
@@ -2795,13 +2893,7 @@
               if (attempt < candidates.length) {
                 img.src = candidates[attempt] + (candidates[attempt].includes('?') ? '&' : '?') + '_t=' + Date.now();
               } else {
-                let isDeleted = false;
-                if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
-                  try {
-                    const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
-                    isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
-                  } catch {}
-                }
+                const isDeleted = await checkEditorProxyDeleted(p);
                 if (isDeleted) {
                   p.fileMissing = true;
                   const wrap = card.querySelector('.st-img-retry-wrap');
@@ -2856,13 +2948,7 @@
             if (attempt < candidates.length) {
               img.src = candidates[attempt] + (candidates[attempt].includes('?') ? '&' : '?') + '_t=' + Date.now();
             } else {
-              let isDeleted = false;
-              if (!String(p.id).startsWith('demo') && p.src && p.src.includes('/api/thumb')) {
-                try {
-                  const headResp = await fetch(p.src, { method: 'HEAD', cache: 'no-store' });
-                  isDeleted = headResp.status === 410 || headResp.headers.get('X-Studio-File-Status') === 'deleted';
-                } catch {}
-              }
+              const isDeleted = await checkEditorProxyDeleted(p);
               if (isDeleted) {
                 p.fileMissing = true;
                 const wrap = card.querySelector('.st-img-retry-wrap');

@@ -394,12 +394,10 @@
     };
 
     if (config.role === 'client') {
-      const token = sessionStorage.getItem('st_token') || localStorage.getItem('st_token');
+      const token = sessionStorage.getItem('st_token') || '';
       if (token) headers['X-Studio-Token'] = token;
     } else {
-      let key = '';
-      try { key = sessionStorage.getItem('st_editor_key') || localStorage.getItem('st_editor_key') || ''; } catch {}
-      if (key) headers['X-Studio-Key'] = key;
+      headers['X-Studio-Req'] = '1';
     }
 
     if (rawMethod === 'DELETE' && /^\/editor\/galleries\/\d+$/.test(resolvedPath)) {
@@ -413,6 +411,7 @@
     const url = (config.apiBase || '') + resolvedPath;
     const fetchOpts = {
       cache: 'no-store',
+      credentials: 'same-origin',
       ...options,
       method: effectiveMethod,
       headers: { ...headers, ...(options.headers || {}) }

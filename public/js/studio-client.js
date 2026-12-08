@@ -28,25 +28,28 @@
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
+  function hashToken(str) {
+    let h = 2166136261;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16);
+  }
+
   function getUrlToken() {
     const params = new URLSearchParams(window.location.search);
     const k = params.get('k');
+    try { localStorage.removeItem('st_token'); } catch (e) {}
     if (k) {
       sessionStorage.setItem('st_token', k);
-      try { localStorage.setItem('st_token', k); } catch (e) {}
       params.delete('k');
       const qs = params.toString();
       const newUrl = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
       window.history.replaceState({}, document.title, newUrl);
     }
-    let token = sessionStorage.getItem('st_token');
-    if (!token) {
-      try {
-        token = localStorage.getItem('st_token');
-        if (token) sessionStorage.setItem('st_token', token);
-      } catch (e) {}
-    }
-    return token;
+    return sessionStorage.getItem('st_token') || '';
   }
 
   function buildWaLink(customText) {
@@ -57,16 +60,20 @@
   }
 
   function buildWaUrl(noteText) {
-    const currentUrl = window.location.href;
-    const teksWa = `Halo, saya *${gallery.title}* sudah selesai memilih *${sel.size}* berkas.\n\nLink Galeri: ${currentUrl}\nCatatan: ${noteText || '-'}`;
+    const token = sessionStorage.getItem('st_token') || '';
+    const pagePath = (window.StudioConfig && window.StudioConfig.clientPageUrl) || window.location.pathname;
+    const fullLink = token
+      ? `${window.location.origin}${pagePath}?k=${encodeURIComponent(token)}`
+      : window.location.href;
+    const teksWa = `Halo, saya *${gallery.title}* sudah selesai memilih *${sel.size}* berkas.\n\nLink Galeri: ${fullLink}\nCatatan: ${noteText || '-'}`;
     return buildWaLink(teksWa);
   }
 
   function saveLocalDraft() {
-    const token = sessionStorage.getItem('st_token') || localStorage.getItem('st_token');
+    const token = sessionStorage.getItem('st_token');
     if (!token || isLocked) return;
     try {
-      localStorage.setItem('st_draft_' + token, JSON.stringify({
+      localStorage.setItem('st_draft_h_' + hashToken(token), JSON.stringify({
         ids: [...sel],
         note: statusData.note || '',
         updatedAt: Date.now()
@@ -90,7 +97,7 @@
 
       if (!isLocked && token) {
         try {
-          const rawDraft = localStorage.getItem('st_draft_' + token);
+          const rawDraft = localStorage.getItem('st_draft_h_' + hashToken(token));
           if (rawDraft) {
             const draft = JSON.parse(rawDraft);
             if (draft && Array.isArray(draft.ids) && draft.ids.length > 0 && sel.size === 0) {
@@ -284,6 +291,11 @@
     });
   }
 
+  function canClientDownloadCurrentView() {
+    if (inResultView || isCurrentResultView) return true;
+    return Boolean(gallery && gallery.allowDownload);
+  }
+
   function renderApp() {
     const isWedding = gallery.category === 'wedding';
     const appEl = $('st-app');
@@ -325,8 +337,11 @@
         <div class="st-banner" id="st-bannerContent"></div>
       </div>
 
-      <div class="st-container" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-        <div id="st-status" class="st-text-muted st-mb-4" role="status">Memuat data berkas...</div>
+      <div class="st-container st-client-status-row">
+        <div id="st-status" class="st-text-muted" role="status">Memuat data berkas...</div>
+        <div id="st-pickDlWrap" style="display: none;">
+          <button type="button" class="st-btn st-btn-outline st-client-dl-trigger" id="st-pickDlBtn">⬇ Unduh Foto / Video</button>
+        </div>
       </div>
 
       <div class="st-container" id="st-filterContainer" style="display: none; padding-top: 0;">
@@ -361,12 +376,17 @@
         </div>
         <div class="st-lightbox-footer">
           <span id="st-lbname" style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
-          <div style="display: flex; gap: 8px; align-items: center;">
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
             <button type="button" class="st-btn st-btn-primary" id="st-lbselBtn"></button>
-            <a id="st-lbDownloadBtn" target="_blank" rel="noopener noreferrer" class="st-btn st-btn-outline" style="display: none;">Unduh</a>
+            <button type="button" class="st-btn st-btn-outline" id="st-lbShareBtn" style="display: none;">Simpan ke Galeri</button>
+            <button type="button" class="st-btn st-btn-outline" id="st-lbDownloadBtn" style="display: none;">⬇ Unduh</button>
           </div>
         </div>
       </div>
+
+      <!-- Download Center Dialog -->
+      <div id="st-clientDlDlg-backdrop" class="st-dialog-backdrop"></div>
+      <div id="st-clientDlDlg" class="st-dialog" style="max-width: 540px;" role="dialog" aria-modal="true" aria-labelledby="st-clientDlTitle"></div>
 
       <!-- Dialog Submit -->
       <div id="st-dlg-backdrop" class="st-dialog-backdrop"></div>
@@ -447,6 +467,12 @@
     const hasVideos = photos.some(p => p.mediaType === 'video');
     const unitLabel = hasVideos ? 'berkas' : 'foto';
 
+    const pickDlWrap = $('st-pickDlWrap');
+    if (pickDlWrap) {
+      const canShowPickDl = Boolean(gallery && gallery.allowDownload && selectablePhotos.length > 0);
+      pickDlWrap.style.display = canShowPickDl ? 'block' : 'none';
+    }
+
     if (maxSelect) {
       $('st-progressWrap').style.display = 'block';
       $('st-count').textContent = `${sel.size} / ${maxSelect} ${unitLabel} dipilih`;
@@ -495,7 +521,7 @@
 
     if (useKeepalive) {
       const config = window.StudioConfig || {};
-      const token = sessionStorage.getItem('st_token') || localStorage.getItem('st_token') || '';
+      const token = sessionStorage.getItem('st_token') || '';
       try {
         fetch((config.apiBase || '') + '/client/selection', {
           method: 'POST',
@@ -573,11 +599,13 @@
   }
 
   async function checkProxyFileDeleted(pItem) {
-    if (!pItem || String(pItem.id).startsWith('demo') || !pItem.src || !pItem.src.includes('/api/thumb')) {
+    if (!pItem || String(pItem.id).startsWith('demo')) {
       return false;
     }
+    const proxyUrl = pItem.proxyThumbUrl || [pItem.src, ...(Array.isArray(pItem.fallbacks) ? pItem.fallbacks : [])].find(u => u && u.includes('/api/thumb')) || '';
+    if (!proxyUrl) return false;
     try {
-      const resp = await fetch(pItem.src, { method: 'HEAD', cache: 'no-store' });
+      const resp = await fetch(proxyUrl, { method: 'HEAD', cache: 'no-store' });
       return resp.status === 410 || resp.headers.get('X-Studio-File-Status') === 'deleted';
     } catch {
       return false;
@@ -689,11 +717,20 @@
 
     const nextBatch = activeRenderList.slice(renderedCount, renderedCount + CHUNK_SIZE);
     const frag = document.createDocumentFragment();
+    const allowDownloadCard = isCurrentResultView || Boolean(gallery && gallery.allowDownload);
 
     nextBatch.forEach((p, idx) => {
       const overallIndex = renderedCount + idx;
       const isVideo = p.mediaType === 'video';
       const durLabel = isVideo ? (p.durationMs ? `▶ ${formatDuration(p.durationMs)}` : 'VIDEO') : '';
+      const showDlBtn = allowDownloadCard && !p.fileMissing;
+      const dlClass = (isVideo ? 'st-dl-card-btn st-dl-card-btn--corner' : 'st-dl-card-btn st-dl-card-btn--next')
+        + (isCurrentResultView ? ' st-dl-card-btn--always' : '');
+      const nameRightStyle = isVideo
+        ? (showDlBtn ? 'style="right: 48px;"' : 'style="right: 10px;"')
+        : (showDlBtn ? 'style="right: 86px;"' : '');
+      const dlSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="16" height="16" aria-hidden="true"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round"/></svg>';
+
       const c = document.createElement('div');
       c.className = 'st-photo-card' + (isVideo ? ' st-photo-card--video' : '') + (!isCurrentResultView && sel.has(p.id) ? ' st-selected' : '');
       c.dataset.i = overallIndex;
@@ -706,7 +743,8 @@
         <div class="st-photo-card__overlay"></div>
         ${isVideo ? `<div class="st-badge-video">${durLabel}</div><button class="st-play-center-btn" type="button" aria-label="Putar video ${esc(p.name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg></button>` : ''}
         ${isCurrentResultView ? '' : '<div class="st-badge-check" aria-hidden="true">✓</div>'}
-        <div class="st-badge-name" ${isVideo ? 'style="right: 10px;"' : ''} title="${esc(p.name)}">${esc(p.name)}</div>
+        <div class="st-badge-name" ${nameRightStyle} title="${esc(p.name)}">${esc(p.name)}</div>
+        ${showDlBtn ? `<button class="${dlClass}" type="button" aria-label="Unduh ${esc(p.name)}" title="Unduh berkas asli">${dlSvg}</button>` : ''}
         ${isVideo ? '' : '<button class="st-zoom-btn" type="button" aria-label="Perbesar foto">⤢</button>'}
       `;
       attachCardImage(c, p, overallIndex);
@@ -974,16 +1012,68 @@
     $('st-lbname').textContent = p.name;
     if (!isVideo) prefetchLbNeighbors();
 
-    const isDemo = String(p.id).startsWith('demo');
+    const allowDownloadLb = (currentLbResultMode || Boolean(gallery && gallery.allowDownload)) && !p.fileMissing;
     const dlBtn = $('st-lbDownloadBtn');
-    if ((currentLbResultMode || isVideo) && !p.fileMissing) {
-      dlBtn.style.display = 'inline-flex';
-      dlBtn.textContent = isVideo ? 'Unduh Video' : 'Unduh';
-      dlBtn.href = isDemo
-        ? (p.srcLg || p.src)
-        : `https://drive.google.com/uc?export=download&id=${encodeURIComponent(p.id)}`;
-    } else {
-      dlBtn.style.display = 'none';
+    const shareBtn = $('st-lbShareBtn');
+    if (dlBtn) {
+      if (allowDownloadLb) {
+        dlBtn.style.display = 'inline-flex';
+        dlBtn.disabled = false;
+        dlBtn.textContent = isVideo ? '⬇ Unduh Video' : '⬇ Unduh Asli';
+        dlBtn.onclick = async () => {
+          if (!window.StudioZip) return;
+          dlBtn.disabled = true;
+          try {
+            await window.StudioZip.downloadSingleFile(p, {
+              onProgress: (prog) => {
+                if (prog && prog.statusText) dlBtn.textContent = prog.statusText;
+              }
+            });
+            toast(`Mengunduh ${p.name || 'berkas'}...`, 'success');
+          } catch (err) {
+            toast(err.message || 'Gagal mengunduh berkas', 'error');
+            dlBtn.textContent = isVideo ? '⬇ Unduh Video' : '⬇ Unduh Asli';
+          } finally {
+            setTimeout(() => {
+              dlBtn.disabled = false;
+              dlBtn.textContent = isVideo ? '⬇ Unduh Video' : '⬇ Unduh Asli';
+            }, 1400);
+          }
+        };
+      } else {
+        dlBtn.style.display = 'none';
+        dlBtn.onclick = null;
+      }
+    }
+
+    if (shareBtn) {
+      const showShare = allowDownloadLb && !isVideo && window.StudioZip && window.StudioZip.canShareFiles();
+      if (showShare) {
+        shareBtn.style.display = 'inline-flex';
+        shareBtn.disabled = false;
+        shareBtn.textContent = 'Simpan ke Galeri';
+        shareBtn.onclick = async () => {
+          shareBtn.disabled = true;
+          try {
+            await window.StudioZip.downloadSingleFile(p, {
+              preferShare: true,
+              onProgress: (prog) => {
+                if (prog && prog.statusText) shareBtn.textContent = prog.statusText;
+              }
+            });
+          } catch (err) {
+            toast(err.message || 'Gagal menyimpan berkas', 'error');
+          } finally {
+            setTimeout(() => {
+              shareBtn.disabled = false;
+              shareBtn.textContent = 'Simpan ke Galeri';
+            }, 1400);
+          }
+        };
+      } else {
+        shareBtn.style.display = 'none';
+        shareBtn.onclick = null;
+      }
     }
 
     if (currentLbResultMode) {
@@ -1029,8 +1119,307 @@
     renderSkeleton();
   }
 
+  let clientDlAbortCtrl = null;
+
+  async function handleCardQuickDownload(btn, item) {
+    if (!item || item.fileMissing || !window.StudioZip) return;
+    if (btn.classList.contains('st-dl-card-btn--loading')) return;
+    const origHtml = btn.innerHTML;
+    btn.classList.add('st-dl-card-btn--loading');
+    btn.disabled = true;
+    try {
+      await window.StudioZip.downloadSingleFile(item, {});
+      btn.classList.remove('st-dl-card-btn--loading');
+      btn.classList.add('st-dl-card-btn--done');
+      btn.innerHTML = '✓';
+      toast(`Mengunduh ${item.name || 'berkas'}...`, 'success');
+      setTimeout(() => {
+        btn.classList.remove('st-dl-card-btn--done');
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }, 1600);
+    } catch (err) {
+      btn.classList.remove('st-dl-card-btn--loading');
+      btn.innerHTML = origHtml;
+      btn.disabled = false;
+      toast(err.message || 'Gagal mengunduh berkas', 'error');
+    }
+  }
+
+  function openClientDownloadModal(mode = 'result') {
+    const dlg = $('st-clientDlDlg');
+    if (!dlg || !window.StudioZip) return;
+
+    const allSource = mode === 'result' ? resultPhotos : photos;
+    const availableAll = allSource.filter(p => !p.fileMissing);
+    const availableSelected = mode === 'result' ? [] : availableAll.filter(p => sel.has(p.id));
+    let activeScope = (mode !== 'result' && availableSelected.length > 0) ? 'selected' : 'all';
+
+    const getScopedItems = () => (activeScope === 'selected' ? availableSelected : availableAll);
+
+    const renderModalBody = () => {
+      const items = getScopedItems();
+      const photoItems = items.filter(p => !window.StudioZip.isVideoItem(p));
+      const videoItems = items.filter(p => window.StudioZip.isVideoItem(p));
+      const isResultMode = mode === 'result';
+
+      dlg.innerHTML = `
+        <h2 id="st-clientDlTitle" style="margin-bottom: 6px;">${isResultMode ? 'Unduh Hasil Edit' : 'Pusat Unduhan Berkas'}</h2>
+        <p class="st-text-muted" style="font-size: 13.5px; margin-bottom: 14px;">
+          Semua berkas diunduh langsung dari server <strong>Google CDN</strong> dengan resolusi asli.
+        </p>
+
+        ${(!isResultMode && availableSelected.length > 0) ? `
+          <div class="st-filter-tabs" id="st-clientDlScopeTabs" style="margin-bottom: 14px;">
+            <button type="button" class="st-filter-tab ${activeScope === 'selected' ? 'st-active' : ''}" data-scope="selected">Pilihan Saya (${availableSelected.length})</button>
+            <button type="button" class="st-filter-tab ${activeScope === 'all' ? 'st-active' : ''}" data-scope="all">Semua Berkas (${availableAll.length})</button>
+          </div>
+        ` : ''}
+
+        <div class="st-download-stat-grid">
+          <div class="st-download-stat-card">
+            <span class="st-download-stat-label">Foto Siap Unduh</span>
+            <span class="st-download-stat-val">${photoItems.length} Foto</span>
+          </div>
+          <div class="st-download-stat-card">
+            <span class="st-download-stat-label">Video Siap Unduh</span>
+            <span class="st-download-stat-val">${videoItems.length} Video</span>
+          </div>
+          <div class="st-download-stat-card">
+            <span class="st-download-stat-label">Jalur Unduh</span>
+            <span class="st-download-stat-val" style="color: #4ade80;">Google Direct</span>
+          </div>
+        </div>
+
+        ${videoItems.length > 0 ? `
+          <div class="st-client-dl-video-box">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
+              <div>
+                <strong style="font-size: 13.5px;">Berkas Video (${videoItems.length})</strong>
+                <div class="st-text-muted" style="font-size: 12px;">Video ukuran besar dialirkan langsung tanpa membebani RAM browser.</div>
+              </div>
+              <button type="button" class="st-btn st-btn-outline" id="st-cdlAllVideosBtn" style="height: 34px; font-size: 12.5px; padding: 0 12px;">⬇ Unduh Semua Video</button>
+            </div>
+            <div class="st-client-dl-video-list">
+              ${videoItems.map((v, idx) => `
+                <div class="st-client-dl-video-row">
+                  <span class="st-client-dl-video-name" title="${esc(v.name)}">${esc(v.name)}</span>
+                  <button type="button" class="st-btn st-btn-outline st-cdl-single-vid" data-vidx="${idx}" style="height: 30px; font-size: 12px; padding: 0 10px;">⬇ Unduh</button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        <div id="st-cdlProgressSection" class="st-progress-wrap" style="display: none; margin-top: 14px;">
+          <div class="st-progress-status-line">
+            <span id="st-cdlStatusMain">Menyiapkan...</span>
+            <span id="st-cdlStatusPercent" style="font-weight: 700;">0%</span>
+          </div>
+          <div class="st-progress-bar">
+            <div class="st-progress-fill st-progress-fill--active" id="st-cdlProgressFill"></div>
+          </div>
+          <div class="st-progress-subline" id="st-cdlStatusSub">Menghubungkan ke Google CDN...</div>
+        </div>
+
+        <div id="st-cdlActions" style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap;">
+          <button type="button" class="st-btn st-btn-outline" id="st-cdlCloseBtn">Tutup</button>
+          ${photoItems.length > 0 ? `<button type="button" class="st-btn st-btn-outline" id="st-cdlDirectBtn">Unduh Foto Satu per Satu</button>` : ''}
+          ${photoItems.length > 0 ? `<button type="button" class="st-btn st-btn-primary" id="st-cdlZipBtn">Unduh Paket ZIP (${photoItems.length} Foto)</button>` : ''}
+        </div>
+      `;
+
+      let isDownloading = false;
+      const scopeTabs = $('st-clientDlScopeTabs');
+      if (scopeTabs) {
+        scopeTabs.querySelectorAll('.st-filter-tab').forEach(tb => {
+          tb.onclick = () => {
+            if (isDownloading) return;
+            activeScope = tb.dataset.scope;
+            renderModalBody();
+          };
+        });
+      }
+
+      const closeBtn = $('st-cdlCloseBtn');
+      const zipBtn = $('st-cdlZipBtn');
+      const directBtn = $('st-cdlDirectBtn');
+      const allVidBtn = $('st-cdlAllVideosBtn');
+      const progressSection = $('st-cdlProgressSection');
+      const progressFill = $('st-cdlProgressFill');
+      const statusMain = $('st-cdlStatusMain');
+      const statusPercent = $('st-cdlStatusPercent');
+      const statusSub = $('st-cdlStatusSub');
+
+      const cancelOrClose = () => {
+        if (isDownloading && clientDlAbortCtrl) {
+          clientDlAbortCtrl.abort();
+          toast('Pengunduhan dibatalkan');
+        }
+        closeDialog('st-clientDlDlg');
+      };
+
+      if (closeBtn) closeBtn.onclick = cancelOrClose;
+
+      openDialog('st-clientDlDlg', {
+        onBeforeClose: () => {
+          if (isDownloading && clientDlAbortCtrl) {
+            clientDlAbortCtrl.abort();
+            toast('Pengunduhan dibatalkan');
+          }
+          return true;
+        }
+      });
+
+      dlg.querySelectorAll('.st-cdl-single-vid').forEach(btn => {
+        btn.onclick = async () => {
+          const v = videoItems[parseInt(btn.dataset.vidx, 10)];
+          if (!v) return;
+          btn.disabled = true;
+          try {
+            await window.StudioZip.downloadSingleFile(v, {});
+            toast(`Mengunduh video ${v.name || ''}...`, 'success');
+          } catch (err) {
+            toast(err.message || 'Gagal mengunduh video', 'error');
+          } finally {
+            setTimeout(() => { btn.disabled = false; }, 1200);
+          }
+        };
+      });
+
+      const runTask = async (taskType) => {
+        isDownloading = true;
+        clientDlAbortCtrl = new AbortController();
+        progressSection.style.display = 'flex';
+        if (zipBtn) zipBtn.disabled = true;
+        if (directBtn) directBtn.disabled = true;
+        if (allVidBtn) allVidBtn.disabled = true;
+        closeBtn.textContent = 'Batalkan';
+
+        try {
+          if (taskType === 'zip') {
+            const res = await window.StudioZip.downloadGalleryZip({
+              title: gallery?.title || 'Galeri',
+              photos: photoItems,
+              role: 'client',
+              zipPrefix: isResultMode ? 'Hasil_Edit_' : 'Foto_',
+              includeManifest: false,
+              signal: clientDlAbortCtrl.signal,
+              concurrency: 3,
+              onProgress: (p) => {
+                progressFill.style.width = `${p.percent}%`;
+                statusPercent.textContent = `${p.percent}%`;
+                if (p.phase === 'downloading') {
+                  statusMain.textContent = `Mengunduh foto ${p.current} dari ${p.total}`;
+                  const sizeStr = p.loadedBytes ? ` (${window.StudioZip.formatBytes(p.loadedBytes)})` : '';
+                  const speedStr = p.speedBps ? ` · ${window.StudioZip.formatBytes(p.speedBps)}/dtk` : '';
+                  statusSub.textContent = `Berkas: ${p.currentName}${sizeStr}${speedStr}`;
+                } else if (p.phase === 'packing') {
+                  statusMain.textContent = 'Mengemas arsip ZIP di browser...';
+                  statusSub.textContent = p.currentName || 'Hampir selesai';
+                } else if (p.phase === 'complete') {
+                  statusMain.textContent = 'Pengunduhan Selesai!';
+                  statusSub.textContent = p.currentName;
+                  progressFill.classList.remove('st-progress-fill--active');
+                }
+              }
+            });
+            if (res && res.missingCount > 0) {
+              toast(`${res.count} foto diunduh (${res.missingCount} berkas tidak tersedia dilewati).`, 'warning');
+            } else if (res && res.zipNames && res.zipNames.length > 1) {
+              toast(`Selesai! ${res.zipNames.length} bagian arsip ZIP berhasil diunduh.`, 'success');
+            } else {
+              toast('Paket ZIP berhasil diunduh!', 'success');
+            }
+          } else if (taskType === 'direct') {
+            await window.StudioZip.downloadFilesDirect({
+              photos: photoItems,
+              signal: clientDlAbortCtrl.signal,
+              delayMs: 550,
+              onProgress: (p) => {
+                progressFill.style.width = `${p.percent}%`;
+                statusPercent.textContent = `${p.percent}%`;
+                statusMain.textContent = `Mengunduh foto ${p.current} dari ${p.total}`;
+                statusSub.textContent = p.currentName;
+              }
+            });
+            statusMain.textContent = 'Pengunduhan Selesai!';
+            progressFill.classList.remove('st-progress-fill--active');
+            toast('Semua foto berhasil diunduh!', 'success');
+          } else if (taskType === 'videos') {
+            await window.StudioZip.downloadVideosQueue({
+              videos: videoItems,
+              signal: clientDlAbortCtrl.signal,
+              onProgress: (p) => {
+                progressFill.style.width = `${p.percent}%`;
+                statusPercent.textContent = `${p.percent}%`;
+                statusMain.textContent = p.phase === 'complete'
+                  ? 'Semua Video Mulai Diunduh!'
+                  : `Mengunduh video ${p.current} dari ${p.total}`;
+                statusSub.textContent = p.currentName;
+              }
+            });
+            progressFill.classList.remove('st-progress-fill--active');
+            toast(`${videoItems.length} video mulai diunduh dari Google Drive.`, 'success');
+          }
+        } catch (err) {
+          if (err.name === 'AbortError' || (err.message && err.message.includes('dibatalkan'))) {
+            statusMain.textContent = 'Pengunduhan Dibatalkan';
+            statusSub.textContent = 'Proses dihentikan.';
+          } else {
+            statusMain.textContent = 'Terjadi Kesalahan';
+            statusSub.textContent = err.message || 'Gagal mengunduh dari Google Drive.';
+            toast(err.message || 'Gagal mengunduh', 'error');
+          }
+          progressFill.style.backgroundColor = '#ef4444';
+          progressFill.classList.remove('st-progress-fill--active');
+        } finally {
+          isDownloading = false;
+          closeBtn.textContent = 'Tutup';
+          if (zipBtn) zipBtn.disabled = false;
+          if (directBtn) directBtn.disabled = false;
+          if (allVidBtn) allVidBtn.disabled = false;
+          closeBtn.onclick = () => closeDialog('st-clientDlDlg');
+        }
+      };
+
+      if (zipBtn) zipBtn.onclick = () => runTask('zip');
+      if (directBtn) directBtn.onclick = () => runTask('direct');
+      if (allVidBtn) allVidBtn.onclick = () => runTask('videos');
+    };
+
+    renderModalBody();
+  }
+
   function bindEvents() {
+    if ($('st-pickDlBtn')) {
+      $('st-pickDlBtn').onclick = () => openClientDownloadModal('selection');
+    }
+
+    $('st-grid').addEventListener('contextmenu', (e) => {
+      if (!canClientDownloadCurrentView() && e.target.closest('.st-photo-card')) {
+        e.preventDefault();
+      }
+    });
+
+    $('st-lb').addEventListener('contextmenu', (e) => {
+      if (!canClientDownloadCurrentView() && (e.target.id === 'st-lbimg' || e.target.closest('#st-lbContent'))) {
+        e.preventDefault();
+      }
+    });
+
     $('st-grid').addEventListener('click', (e) => {
+      const dlCardBtn = e.target.closest('.st-dl-card-btn');
+      if (dlCardBtn) {
+        e.stopPropagation();
+        const card = dlCardBtn.closest('.st-photo-card');
+        if (!card) return;
+        const idx = parseInt(card.dataset.i, 10);
+        const list = activeRenderList;
+        if (list[idx]) handleCardQuickDownload(dlCardBtn, list[idx]);
+        return;
+      }
+
       const retryBtn = e.target.closest('.st-retry-img-btn');
       if (retryBtn) {
         e.stopPropagation();
@@ -1193,9 +1582,9 @@
         statusData.status = 'submitted';
         statusData.note = note;
         isLocked = true;
-        const curToken = sessionStorage.getItem('st_token') || localStorage.getItem('st_token');
+        const curToken = sessionStorage.getItem('st_token');
         if (curToken) {
-          try { localStorage.removeItem('st_draft_' + curToken); } catch (e) {}
+          try { localStorage.removeItem('st_draft_h_' + hashToken(curToken)); } catch (e) {}
         }
         setSaveStatus('Terkirim ✓', 'st-saved');
         checkStatus();
@@ -1239,20 +1628,23 @@
           $('st-subtitle').textContent = isWedding
             ? 'Ketuk foto atau video untuk melihat atau mengunduh hasil edit pernikahan Anda.'
             : 'Ketuk foto untuk memperbesar atau mengunduh hasil edit.';
-          const isDemoFolder = !res.folderId || String(res.folderId).startsWith('demo');
           const filesCount = resultPhotos.length;
           const photoCount = resultPhotos.filter(p => p.mediaType !== 'video').length;
           const videoCount = resultPhotos.filter(p => p.mediaType === 'video').length;
 
+          if ($('st-pickDlWrap')) $('st-pickDlWrap').style.display = 'none';
           $('st-status').innerHTML = `
             <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 8px;">
               <button type="button" class="st-btn st-btn-outline" id="st-backToSelectBtn">← Kembali ke Pilihan Berkas</button>
-              ${!isDemoFolder ? `<a href="https://drive.google.com/drive/folders/${encodeURIComponent(res.folderId)}" target="_blank" rel="noopener noreferrer" class="st-btn st-btn-secondary">Buka Folder di Google Drive</a>` : ''}
+              ${filesCount > 0 ? `<button type="button" class="st-btn st-btn-primary" id="st-resultDlCenterBtn">⬇ Unduh Semua / Paket ZIP</button>` : ''}
             </div>
             <div class="st-text-muted">${filesCount ? (videoCount > 0 ? `${filesCount} berkas hasil edit (${photoCount} foto, ${videoCount} video).` : `${filesCount} foto hasil edit tersedia.`) : 'Belum ada berkas di folder hasil edit ini.'}</div>
           `;
           if ($('st-backToSelectBtn')) {
             $('st-backToSelectBtn').onclick = exitResultView;
+          }
+          if ($('st-resultDlCenterBtn')) {
+            $('st-resultDlCenterBtn').onclick = () => openClientDownloadModal('result');
           }
           $('st-bottomBar').style.display = 'none';
           $('st-bannerContainer').style.display = 'none';

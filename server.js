@@ -51,11 +51,17 @@ const PUBLIC_DIR = [
   path.join(process.cwd(), 'public')
 ].find(p => fs.existsSync(p)) || path.join(__dirname, 'public');
 
+const PRIVATE_EDITOR_DIR = [
+  path.join(__dirname, 'private-editor'),
+  path.join(process.cwd(), 'private-editor')
+].find(p => fs.existsSync(p)) || path.join(__dirname, 'private-editor');
+
 // In-memory memory-lock for thumbnail fetching to prevent stampedes
 const thumbnailLocks = new Map();
 
 // In-memory rate limiting buckets
 const authFailRateMap = new Map();
+const clientFailRateMap = new Map();
 const resolveRateMap = new Map();
 
 function getClientIp(req) {
@@ -96,6 +102,96 @@ function safeCompare(a, b) {
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Per-gallery download policy stored safely inside existing selected_meta JSON (0 schema change)
+function resolveAllowClientDownload(gallery) {
+  const meta = (gallery && typeof gallery.selected_meta === 'object' && gallery.selected_meta && !Array.isArray(gallery.selected_meta))
+    ? gallery.selected_meta
+    : {};
+  if (typeof meta.__allow_dl === 'boolean') return meta.__allow_dl;
+  return gallery?.category === 'wedding';
+}
+
+function setGalleryAllowDownloadMeta(gallery, allowFlag) {
+  if (!gallery) return;
+  const meta = (gallery.selected_meta && typeof gallery.selected_meta === 'object' && !Array.isArray(gallery.selected_meta))
+    ? { ...gallery.selected_meta }
+    : {};
+  meta.__allow_dl = Boolean(allowFlag);
+  gallery.selected_meta = meta;
+}
+
+function sanitizeClientSelectedMeta(metaObj) {
+  const out = {};
+  if (metaObj && typeof metaObj === 'object') {
+    for (const [k, v] of Object.entries(metaObj)) {
+      if (!k.startsWith('__')) out[k] = v;
+    }
+  }
+  return out;
+}
+
+// Scoped HMAC-SHA256 signature for /api/thumb fallback proxy
+function getThumbSecret() {
+  return `st-thumb-v1:${process.env.THUMB_SECRET || process.env.EDITOR_KEY || DEFAULT_EDITOR_KEY}:${GOOGLE_API_KEY}`;
+}
+
+function signThumbUrl(fileId, scope = 'ed') {
+  return crypto.createHmac('sha256', getThumbSecret())
+    .update(`${scope}:${fileId}`)
+    .digest('hex')
+    .slice(0, 20);
+}
+
+// Stateless HMAC HttpOnly admin session cookie helpers
+function parseCookies(req) {
+  const out = {};
+  const raw = req && req.headers && req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return out;
+  raw.split(';').forEach(pair => {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) return;
+    const k = pair.slice(0, idx).trim();
+    const v = pair.slice(idx + 1).trim();
+    if (k) {
+      try { out[k] = decodeURIComponent(v); } catch { out[k] = v; }
+    }
+  });
+  return out;
+}
+
+function createAdminSessionToken(validKey, ttlMs = 12 * 60 * 60 * 1000) {
+  const exp = Date.now() + ttlMs;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = `${exp}.${nonce}`;
+  const sig = crypto.createHmac('sha256', `st-sess:${validKey}`).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminSessionToken(token, validKey) {
+  if (!token || !validKey || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const [expStr, nonce, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Date.now() > exp || !/^[a-f0-9]{24}$/.test(nonce)) return false;
+  const expectedSig = crypto.createHmac('sha256', `st-sess:${validKey}`).update(`${expStr}.${nonce}`).digest('hex');
+  return safeCompare(sig, expectedSig);
+}
+
+function buildAdminCookieHeader(req, tokenValue, maxAgeSec = 43200) {
+  const fwdProto = req.headers['x-forwarded-proto'];
+  const isHttps = Boolean(req.socket?.encrypted || (fwdProto && fwdProto.split(',')[0].trim().toLowerCase() === 'https'));
+  const parts = [
+    `st_admin_sess=${encodeURIComponent(tokenValue)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    `Max-Age=${maxAgeSec}`
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
 }
 
 // Allowed thumbnail widths
@@ -176,8 +272,8 @@ function makeDemoVideo(i, folderId) {
   };
 }
 
-// Multi-tier thumbnail URL builder
-function buildThumbUrls(fileId, thumbLink = '', folderId = '') {
+// Multi-tier thumbnail URL builder (Google CDN primary -> 0% server load, signed /api/thumb fallback)
+function buildThumbUrls(fileId, thumbLink = '', scope = 'ed', allowHighRes = true) {
   if (String(fileId).startsWith('demo')) {
     const link = thumbLink || '';
     return {
@@ -185,61 +281,81 @@ function buildThumbUrls(fileId, thumbLink = '', folderId = '') {
       srcLg: link,
       fallbackSrc: link,
       fallbackSrcLg: link,
+      proxyThumbUrl: '',
       fallbacks: [],
       fallbacksLg: []
     };
   }
 
-  const proxy400 = `/api/thumb?id=${encodeURIComponent(fileId)}&w=400${folderId ? `&f=${encodeURIComponent(folderId)}` : ''}`;
-  const proxy1600 = `/api/thumb?id=${encodeURIComponent(fileId)}&w=1600${folderId ? `&f=${encodeURIComponent(folderId)}` : ''}`;
+  const safeScope = String(scope || 'ed');
+  const sig = signThumbUrl(fileId, safeScope);
+  const lgWidth = allowHighRes ? 1600 : 1200;
+
+  const signedProxy400 = `/api/thumb?id=${encodeURIComponent(fileId)}&w=400&g=${encodeURIComponent(safeScope)}&sig=${sig}`;
+  const signedProxyLg = `/api/thumb?id=${encodeURIComponent(fileId)}&w=${allowHighRes ? 1600 : 800}&g=${encodeURIComponent(safeScope)}&sig=${sig}`;
 
   let cdn400 = '';
-  let cdn1600 = '';
+  let cdnLg = '';
   if (thumbLink) {
     if (thumbLink.includes('drive.google.com/thumbnail')) {
       const sep = thumbLink.includes('?') ? '&' : '?';
       cdn400 = `${thumbLink}${sep}sz=w400`;
-      cdn1600 = `${thumbLink}${sep}sz=w1600`;
+      cdnLg = `${thumbLink}${sep}sz=w${lgWidth}`;
     } else if (!thumbLink.includes('drive-storage')) {
       const base = thumbLink.replace(/=[sw]\d+.*$/, '');
       cdn400 = `${base}=s400`;
-      cdn1600 = `${base}=s1600`;
+      cdnLg = `${base}=s${lgWidth}`;
     }
   }
 
-  const driveThumb400 = `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w400`;
-  const driveThumb1600 = `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w1600`;
   const lh3_400 = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w400`;
-  const lh3_1600 = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w1600`;
+  const lh3_lg = `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w${lgWidth}`;
+  const driveThumb400 = `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w400`;
+  const driveThumbLg = `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${lgWidth}`;
 
-  // Candidates for w=400: backend proxy first (prevents ORB & CORS blocks in browser)
-  const c400 = [proxy400];
+  // Candidates for w=400: Google CDN direct first (0% server load), signed proxy last fallback + 410 probe
+  const c400 = [lh3_400];
   if (cdn400) c400.push(cdn400);
-  c400.push(lh3_400);
-  c400.push(driveThumb400);
+  c400.push(driveThumb400, signedProxy400);
   const candidates400 = [...new Set(c400.filter(Boolean))];
 
-  // Candidates for w=1600: backend proxy first
-  const c1600 = [proxy1600];
-  if (cdn1600) c1600.push(cdn1600);
-  c1600.push(lh3_1600);
-  c1600.push(driveThumb1600);
-  const candidates1600 = [...new Set(c1600.filter(Boolean))];
+  // Candidates for lightbox: Google CDN direct first, signed proxy last fallback
+  const cLg = [lh3_lg];
+  if (cdnLg) cLg.push(cdnLg);
+  cLg.push(driveThumbLg, signedProxyLg);
+  const candidatesLg = [...new Set(cLg.filter(Boolean))];
 
   return {
-    src: proxy400,
-    srcLg: proxy1600,
-    fallbackSrc: candidates400[1] || lh3_400,
-    fallbackSrcLg: candidates1600[1] || lh3_1600,
+    src: candidates400[0],
+    srcLg: candidatesLg[0],
+    fallbackSrc: candidates400[1] || signedProxy400,
+    fallbackSrcLg: candidatesLg[1] || signedProxyLg,
+    proxyThumbUrl: signedProxy400,
     fallbacks: candidates400.slice(1),
-    fallbacksLg: candidates1600.slice(1)
+    fallbacksLg: candidatesLg.slice(1)
   };
 }
 
-// Format client photo/video item
-function formatClientPhotoItem(p, folderId, isMissing = false) {
+// Format client/editor photo/video item
+function formatClientPhotoItem(p, isMissing = false, scope = 'ed', canDownload = true) {
   const isVideo = p.media_type === 'video' || (p.mime && p.mime.startsWith('video/')) || /\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(p.name || '');
-  const thumbUrls = buildThumbUrls(p.id, p.thumb_link || '', folderId);
+  const isDemo = String(p.id || '').startsWith('demo');
+  const thumbUrls = buildThumbUrls(p.id, p.thumb_link || '', scope, canDownload);
+
+  let downloadUrl = null;
+  let downloadFallbackUrl = null;
+  if (canDownload) {
+    if (isDemo) {
+      downloadUrl = thumbUrls.srcLg || thumbUrls.src;
+    } else if (isVideo) {
+      downloadUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(p.id)}&export=download&confirm=t`;
+      downloadFallbackUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(p.id)}`;
+    } else {
+      downloadUrl = `https://lh3.googleusercontent.com/d/${encodeURIComponent(p.id)}=s0`;
+      downloadFallbackUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(p.id)}&export=download&confirm=t`;
+    }
+  }
+
   return {
     id: p.id,
     name: p.name,
@@ -248,6 +364,8 @@ function formatClientPhotoItem(p, folderId, isMissing = false) {
     mediaType: isVideo ? 'video' : 'photo',
     durationMs: p.duration_ms || null,
     previewUrl: isVideo ? `https://drive.google.com/file/d/${encodeURIComponent(p.id)}/preview` : null,
+    downloadUrl,
+    downloadFallbackUrl,
     ...thumbUrls
   };
 }
@@ -692,7 +810,7 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
     if (nameMissing) missingCount++;
 
     const dbThumb = dbFile ? dbFile.thumb_link : '';
-    const thumbUrls = buildThumbUrls(sid, dbThumb, g.source_folder_id);
+    const thumbUrls = buildThumbUrls(sid, dbThumb, 'ed', true);
     const isVideo = dbFile?.media_type === 'video' || (dbFile?.mime && dbFile.mime.startsWith('video/')) || /\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(name || sid);
 
     selectedPhotos.push({
@@ -704,6 +822,10 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
       mediaType: isVideo ? 'video' : 'photo',
       durationMs: dbFile?.duration_ms || null,
       previewUrl: isVideo ? `https://drive.google.com/file/d/${encodeURIComponent(sid)}/preview` : null,
+      downloadUrl: isVideo
+        ? `https://drive.usercontent.google.com/download?id=${encodeURIComponent(sid)}&export=download&confirm=t`
+        : `https://lh3.googleusercontent.com/d/${encodeURIComponent(sid)}=s0`,
+      downloadFallbackUrl: `https://drive.usercontent.google.com/download?id=${encodeURIComponent(sid)}&export=download&confirm=t`,
       ...thumbUrls
     });
   }
@@ -727,6 +849,7 @@ async function buildEditorGalleryDetail(g, forceRefresh = false, baseUrl = '') {
     title: g.title,
     status: g.status,
     maxSelect: category === 'wedding' ? 0 : Number(g.max_select || 0),
+    allow_client_download: resolveAllowClientDownload(g),
     note: g.note || '',
     syncedAt,
     folderDeleted,
@@ -859,6 +982,16 @@ async function handleThumbRequest(req, res, url) {
   if (!fileId || !/^[A-Za-z0-9_-]{5,}$/.test(fileId)) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(isHead ? undefined : 'Invalid file ID');
+  }
+
+  const scope = (url.searchParams.get('g') || '').trim();
+  const sig = (url.searchParams.get('sig') || '').trim();
+  if (!scope || !/^[A-Za-z0-9_-]{1,32}$/.test(scope) || !sig || !safeCompare(sig, signThumbUrl(fileId, scope))) {
+    res.writeHead(403, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(isHead ? undefined : 'Akses thumbnail ditolak');
   }
 
   const cachedPath = getCachedThumbPath(fileId, w);
@@ -1021,7 +1154,7 @@ async function readJsonBody(req) {
   });
 }
 
-function verifyEditor(req, url) {
+function verifyEditor(req, url, isApiMutation = false, baseUrl = '') {
   const ip = getClientIp(req);
   const rl = checkRateLimit(authFailRateMap, ip, 10, 60000);
   if (!rl.allowed) {
@@ -1042,7 +1175,36 @@ function verifyEditor(req, url) {
   const validKey = (settings.editor_key || DEFAULT_EDITOR_KEY || '').trim();
 
   if (passedKey && validKey && safeCompare(passedKey, validKey)) {
-    return { ok: true };
+    return { ok: true, authMethod: 'key', validKey };
+  }
+
+  if (passedKey) {
+    recordRateHit(authFailRateMap, ip, 60000);
+    return {
+      ok: false,
+      status: 401,
+      code: 'unauthorized',
+      error: 'Kunci editor tidak valid atau sudah diganti.'
+    };
+  }
+
+  const cookies = parseCookies(req);
+  if (cookies.st_admin_sess && verifyAdminSessionToken(cookies.st_admin_sess, validKey)) {
+    if (isApiMutation) {
+      const hasCsrfHeader = req.headers['x-studio-req'] === '1';
+      const reqOrigin = req.headers.origin;
+      const configuredOrigin = process.env.APP_URL ? process.env.APP_URL.replace(/\/+$/, '') : '';
+      const validOrigin = !reqOrigin || reqOrigin === baseUrl || (configuredOrigin && reqOrigin === configuredOrigin);
+      if (!hasCsrfHeader || !validOrigin) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'csrf_blocked',
+          error: 'Permintaan ditolak oleh validasi keamanan (CSRF).'
+        };
+      }
+    }
+    return { ok: true, authMethod: 'cookie', validKey };
   }
 
   recordRateHit(authFailRateMap, ip, 60000);
@@ -1054,18 +1216,171 @@ function verifyEditor(req, url) {
   };
 }
 
+function hasValidAdminCookie(req) {
+  const cookies = parseCookies(req);
+  if (!cookies.st_admin_sess) return false;
+  const settings = getSettings();
+  const validKey = (settings.editor_key || DEFAULT_EDITOR_KEY || '').trim();
+  return verifyAdminSessionToken(cookies.st_admin_sess, validKey);
+}
+
+function renderEditorGateHtml(errorMsg = '') {
+  const escHtml = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Akses Editor Terproteksi</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f0f10; color: #f5f5f5; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 20px; }
+    .gate-card { width: 100%; max-width: 420px; background: #1a1a1c; border: 1px solid #2e2e32; border-radius: 16px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.5); }
+    .gate-title { margin: 0 0 8px 0; font-size: 22px; font-weight: 700; color: #ffffff; }
+    .gate-sub { margin: 0 0 20px 0; font-size: 14px; line-height: 1.5; color: #b5b5bd; }
+    .gate-label { display: block; font-size: 13px; font-weight: 600; color: #e2e2e8; margin-bottom: 8px; }
+    .gate-input-wrap { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+    .gate-input { flex: 1; height: 42px; padding: 0 14px; border-radius: 10px; border: 1px solid #35353a; background: #111113; color: #ffffff; font-size: 14px; outline: none; }
+    .gate-input:focus { border-color: #ef4444; box-shadow: 0 0 0 3px rgba(239,68,68,0.2); }
+    .gate-toggle { height: 42px; padding: 0 12px; border-radius: 10px; border: 1px solid #35353a; background: #232327; color: #e5e5e5; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .gate-toggle:hover { background: #2d2d33; }
+    .gate-btn { width: 100%; height: 44px; border: 0; border-radius: 10px; background: #d31510; color: #ffffff; font-size: 15px; font-weight: 700; cursor: pointer; transition: background 0.15s ease; }
+    .gate-btn:hover:not(:disabled) { background: #b5110d; }
+    .gate-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+    .gate-err { display: ${errorMsg ? 'block' : 'none'}; margin-bottom: 14px; padding: 11px 14px; border-radius: 10px; border: 1px solid rgba(248,113,113,0.45); background: rgba(248,113,113,0.1); color: #fca5a5; font-size: 13.5px; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <main class="gate-card" role="region" aria-labelledby="gateTitle">
+    <h1 class="gate-title" id="gateTitle">Masuk Dashboard Editor</h1>
+    <p class="gate-sub">Area khusus pengelola studio. Masukkan kunci akses editor untuk melanjutkan.</p>
+    <div id="gateErr" class="gate-err" role="alert">${escHtml(errorMsg)}</div>
+    <form id="gateForm" autocomplete="off">
+      <label class="gate-label" for="gateKey">Kunci Akses Editor</label>
+      <div class="gate-input-wrap">
+        <input id="gateKey" class="gate-input" type="password" required placeholder="Masukkan kunci editor..." autofocus>
+        <button id="gateVis" class="gate-toggle" type="button" aria-label="Tampilkan atau sembunyikan kunci">Lihat</button>
+      </div>
+      <button id="gateSubmit" class="gate-btn" type="submit">Masuk ke Dashboard</button>
+    </form>
+  </main>
+  <script>
+    (function() {
+      var input = document.getElementById('gateKey');
+      var toggle = document.getElementById('gateVis');
+      var form = document.getElementById('gateForm');
+      var submit = document.getElementById('gateSubmit');
+      var errEl = document.getElementById('gateErr');
+      if (toggle && input) {
+        toggle.onclick = function() {
+          var isPwd = input.type === 'password';
+          input.type = isPwd ? 'text' : 'password';
+          toggle.textContent = isPwd ? 'Sembunyi' : 'Lihat';
+        };
+      }
+      if (form) {
+        form.onsubmit = async function(e) {
+          e.preventDefault();
+          var val = (input.value || '').trim();
+          if (!val) return;
+          submit.disabled = true;
+          submit.textContent = 'Memverifikasi...';
+          errEl.style.display = 'none';
+          try {
+            var res = await fetch('/api/editor/login', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json', 'X-Studio-Req': '1' },
+              body: JSON.stringify({ key: val })
+            });
+            var data = await res.json().catch(function() { return {}; });
+            if (!res.ok) {
+              throw new Error(data.message || 'Kunci editor tidak valid atau sudah diganti.');
+            }
+            window.location.reload();
+          } catch (err) {
+            errEl.textContent = err.message || 'Gagal memverifikasi kunci.';
+            errEl.style.display = 'block';
+            submit.disabled = false;
+            submit.textContent = 'Masuk ke Dashboard';
+          }
+        };
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function serveStaticFile(res, resolvedPath, method, isPrivate = false) {
+  const ext = path.extname(resolvedPath).toLowerCase();
+  const mimeTypes = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.ico': 'image/x-icon'
+  };
+  const contentType = mimeTypes[ext] || 'application/octet-stream';
+  const stat = fs.statSync(resolvedPath);
+  const etag = `"st-${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+  const isCodeAsset = ext === '.js' || ext === '.css';
+  const cacheHeader = isPrivate
+    ? 'private, no-store, no-cache, must-revalidate'
+    : (ext === '.html' ? 'no-cache, no-store, must-revalidate' : (isCodeAsset ? 'public, no-cache, must-revalidate' : 'public, max-age=86400'));
+
+  if (!isPrivate && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { 'ETag': etag, 'Cache-Control': cacheHeader });
+    return res.end();
+  }
+
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': stat.size,
+    'ETag': etag,
+    'Cache-Control': cacheHeader
+  });
+  if (method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(resolvedPath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.writeHead(404);
+    res.end();
+  });
+  return stream.pipe(res);
+}
+
 function verifyClient(req, url) {
+  const ip = getClientIp(req);
+  const rl = checkRateLimit(clientFailRateMap, ip, 20, 60000);
+  if (!rl.allowed) {
+    return {
+      ok: false,
+      error: 'Terlalu banyak percobaan tautan yang tidak valid. Silakan tunggu 1 menit lalu coba lagi.',
+      status: 429
+    };
+  }
+
   const headerToken = req.headers['x-studio-token'];
   const queryToken = url.searchParams.get('k') || url.searchParams.get('token');
   const token = (headerToken || queryToken || '').trim();
 
   if (!token) {
+    recordRateHit(clientFailRateMap, ip, 60000);
     return { ok: false, error: 'Token tidak disertakan.', status: 401 };
   }
 
   const galleries = getGalleries();
   const gallery = galleries.find(g => typeof g.token === 'string' && safeCompare(g.token, token));
   if (!gallery) {
+    recordRateHit(clientFailRateMap, ip, 60000);
     return { ok: false, error: 'Token galeri tidak valid atau galeri tidak ditemukan.', status: 401 };
   }
 
@@ -1112,14 +1427,14 @@ function setSecurityHeaders(req, res, baseUrl) {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, X-Studio-Token, X-Studio-Key, X-WP-Nonce, X-HTTP-Method-Override');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, X-Studio-Token, X-Studio-Key, X-Studio-Req, X-WP-Nonce, X-HTTP-Method-Override');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://*.googleusercontent.com https://drive.google.com https://*.google.com; frame-src 'self' https://drive.google.com; connect-src 'self' https://*.googleusercontent.com https://drive.google.com https://*.google.com; object-src 'none'; base-uri 'self'"
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://*.googleusercontent.com https://drive.google.com https://*.google.com; frame-src 'self' https://drive.google.com https://drive.usercontent.google.com; connect-src 'self' https://*.googleusercontent.com https://drive.google.com https://drive.usercontent.google.com https://*.google.com; object-src 'none'; base-uri 'self'"
   );
 }
 
@@ -1143,10 +1458,17 @@ export async function handleRequest(req, res) {
       return sendError(res, 400, 'invalid_url', 'Format URL permintaan tidak valid.');
     }
 
+    let isGateRewrite = false;
     let pathname = url.pathname;
     if (url.searchParams.has('__path')) {
       const sub = url.searchParams.get('__path').replace(/^\/+/, '');
-      pathname = sub ? '/' + sub : '/';
+      if (sub === '_gate' || sub.startsWith('_gate/')) {
+        isGateRewrite = true;
+        const stripped = sub.slice(5);
+        pathname = stripped.startsWith('/') ? stripped : ('/' + stripped);
+      } else {
+        pathname = sub ? '/' + sub : '/';
+      }
     } else if (req.headers['x-matched-path'] && !req.headers['x-matched-path'].includes('index')) {
       pathname = req.headers['x-matched-path'];
     }
@@ -1157,61 +1479,112 @@ export async function handleRequest(req, res) {
     }
 
     // ----------------------------------------------------
-    // 1. STATIC ASSETS & HTML PAGES (before API routing)
+    // 1. PRIVATE EDITOR GATE & STATIC ASSETS INTERCEPTOR
     // ----------------------------------------------------
-    if ((method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api') && !url.searchParams.has('__path')) {
+    const isApiRoutePath = pathname === '/api' || pathname.startsWith('/api/');
+    if ((method === 'GET' || method === 'HEAD') && !isApiRoutePath && (!url.searchParams.has('__path') || isGateRewrite)) {
       const pageParam = (url.searchParams.get('page') || '').toLowerCase();
-      let relativeAssetPath = null;
-      const cssIdx = pathname.indexOf('/css/');
-      const jsIdx = pathname.indexOf('/js/');
-      if (cssIdx !== -1) {
-        relativeAssetPath = pathname.slice(cssIdx + 1);
-      } else if (jsIdx !== -1) {
-        relativeAssetPath = pathname.slice(jsIdx + 1);
+      if (pathname === '/admin' || pathname.startsWith('/admin/')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(method === 'HEAD' ? undefined : 'Not Found');
       }
 
-      let filePath = '';
-      if (relativeAssetPath) {
-        filePath = path.join(PUBLIC_DIR, relativeAssetPath);
-      } else if (pathname === '/' || pathname === '/client' || pathname === '/studio/client' || pathname === '/wedding/client' || pageParam === 'client' || pageParam === 'wedding-client') {
-        filePath = path.join(PUBLIC_DIR, 'client.html');
-      } else if (pathname === '/editor' || pathname === '/studio/editor' || pathname === '/wedding/editor' || pageParam === 'editor' || pageParam === 'studio-editor' || pageParam === 'wedding-editor') {
-        filePath = path.join(PUBLIC_DIR, 'editor.html');
-      } else {
-        filePath = path.join(PUBLIC_DIR, pathname.replace(/^\/+/, ''));
+      const lowerPath = pathname.toLowerCase();
+      const isPrivateJs = lowerPath.endsWith('/js/studio-editor.js');
+      const isPrivateCss = lowerPath.endsWith('/css/studio-editor.css');
+      const isDirectEditorHtml = lowerPath === '/editor.html' || lowerPath.endsWith('/editor.html');
+
+      if (isPrivateJs || isPrivateCss || isDirectEditorHtml) {
+        if (!hasValidAdminCookie(req)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+          return res.end(method === 'HEAD' ? undefined : 'Not Found');
+        }
+        const targetName = isPrivateJs ? 'studio-editor.js' : (isPrivateCss ? 'studio-editor.css' : 'editor.html');
+        const privPath = path.resolve(path.join(PRIVATE_EDITOR_DIR, targetName));
+        if (fs.existsSync(privPath) && fs.statSync(privPath).isFile()) {
+          return serveStaticFile(res, privPath, method, true);
+        }
       }
 
-      const publicRoot = path.resolve(PUBLIC_DIR);
-      const resolvedPath = path.resolve(filePath);
-      if ((resolvedPath === publicRoot || resolvedPath.startsWith(publicRoot + path.sep)) && fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-        const ext = path.extname(resolvedPath).toLowerCase();
-        const mimeTypes = {
-          '.html': 'text/html; charset=utf-8',
-          '.css': 'text/css; charset=utf-8',
-          '.js': 'application/javascript; charset=utf-8',
-          '.json': 'application/json; charset=utf-8',
-          '.svg': 'image/svg+xml',
-          '.png': 'image/png',
-          '.jpg': 'image/jpeg',
-          '.jpeg': 'image/jpeg',
-          '.gif': 'image/gif',
-          '.webp': 'image/webp',
-          '.ico': 'image/x-icon'
-        };
-        const contentType = mimeTypes[ext] || 'application/octet-stream';
-        const stat = fs.statSync(resolvedPath);
+      const isEditorRoute = (
+        pathname === '/editor' ||
+        pathname === '/studio/editor' ||
+        pathname === '/wedding/editor' ||
+        pageParam === 'editor' ||
+        pageParam === 'studio-editor' ||
+        pageParam === 'wedding-editor'
+      );
+
+      if (isEditorRoute) {
+        const hasQueryKey = url.searchParams.has('key') || url.searchParams.has('editor_key');
+        if (hasQueryKey) {
+          const auth = verifyEditor(req, url, false, baseUrl);
+          if (auth.ok) {
+            const sessToken = createAdminSessionToken(auth.validKey);
+            const cleanUrl = new URL(url.href);
+            cleanUrl.searchParams.delete('key');
+            cleanUrl.searchParams.delete('editor_key');
+            cleanUrl.searchParams.delete('__path');
+            res.writeHead(302, {
+              'Location': cleanUrl.pathname + (cleanUrl.search || ''),
+              'Set-Cookie': buildAdminCookieHeader(req, sessToken, 43200),
+              'Cache-Control': 'no-store'
+            });
+            return res.end();
+          }
+          const gateHtml = renderEditorGateHtml(auth.error || 'Kunci editor tidak valid.');
+          const buf = Buffer.from(gateHtml, 'utf8');
+          res.writeHead(auth.status === 429 ? 429 : 401, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': buf.length,
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': 'noindex, nofollow'
+          });
+          return res.end(method === 'HEAD' ? undefined : buf);
+        }
+
+        if (hasValidAdminCookie(req)) {
+          const editorHtmlPath = path.resolve(path.join(PRIVATE_EDITOR_DIR, 'editor.html'));
+          if (fs.existsSync(editorHtmlPath) && fs.statSync(editorHtmlPath).isFile()) {
+            return serveStaticFile(res, editorHtmlPath, method, true);
+          }
+        }
+
+        const gateHtml = renderEditorGateHtml('');
+        const buf = Buffer.from(gateHtml, 'utf8');
         res.writeHead(200, {
-          'Content-Type': contentType,
-          'Content-Length': stat.size,
-          'Cache-Control': ext === '.html' ? 'no-cache, no-store, must-revalidate' : 'public, max-age=86400'
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          'X-Robots-Tag': 'noindex, nofollow'
         });
-        if (method === 'HEAD') return res.end();
-        const stream = fs.createReadStream(resolvedPath);
-        stream.on('error', () => {
-          if (!res.headersSent) res.writeHead(404);
-          res.end();
-        });
-        return stream.pipe(res);
+        return res.end(method === 'HEAD' ? undefined : buf);
+      }
+
+      if (!isGateRewrite) {
+        let relativeAssetPath = null;
+        const cssIdx = pathname.indexOf('/css/');
+        const jsIdx = pathname.indexOf('/js/');
+        if (cssIdx !== -1) {
+          relativeAssetPath = pathname.slice(cssIdx + 1);
+        } else if (jsIdx !== -1) {
+          relativeAssetPath = pathname.slice(jsIdx + 1);
+        }
+
+        let filePath = '';
+        if (relativeAssetPath) {
+          filePath = path.join(PUBLIC_DIR, relativeAssetPath);
+        } else if (pathname === '/' || pathname === '/client' || pathname === '/studio/client' || pathname === '/wedding/client' || pageParam === 'client' || pageParam === 'wedding-client') {
+          filePath = path.join(PUBLIC_DIR, 'client.html');
+        } else {
+          filePath = path.join(PUBLIC_DIR, pathname.replace(/^\/+/, ''));
+        }
+
+        const publicRoot = path.resolve(PUBLIC_DIR);
+        const resolvedPath = path.resolve(filePath);
+        if ((resolvedPath === publicRoot || resolvedPath.startsWith(publicRoot + path.sep)) && fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+          return serveStaticFile(res, resolvedPath, method, false);
+        }
       }
     }
 
@@ -1267,9 +1640,10 @@ export async function handleRequest(req, res) {
       title: g.title,
       category,
       maxSelect: category === 'wedding' ? 0 : Number(g.max_select || 0),
+      allowDownload: resolveAllowClientDownload(g),
       status: g.status,
       selectedIds: ids,
-      selectedMeta: g.selected_meta || {},
+      selectedMeta: sanitizeClientSelectedMeta(g.selected_meta),
       note: g.note || '',
       submittedAt: g.submitted_at || null,
       hasResult: Boolean(g.result_folder_id),
@@ -1283,19 +1657,20 @@ export async function handleRequest(req, res) {
     if (!auth.ok) return sendError(res, auth.status, 'unauthorized', auth.error);
 
     const g = auth.gallery;
+    const canDownload = resolveAllowClientDownload(g);
     try {
       const files = await getFileIndex(g.source_folder_id, false);
       const cache = getFilesCache();
       const syncMeta = cache[g.source_folder_id] || {};
       const syncedAt = syncMeta.synced_at || '';
-      const etag = `W/"st-p-${crypto.createHash('md5').update(`${g.source_folder_id}|${files.length}|${syncedAt}`).digest('hex')}"`;
+      const etag = `W/"st-p-${crypto.createHash('md5').update(`${g.id}|${g.source_folder_id}|${files.length}|${syncedAt}|${canDownload ? 1 : 0}`).digest('hex')}"`;
 
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, { 'ETag': etag });
         return res.end();
       }
 
-      const formatted = files.map(p => formatClientPhotoItem(p, g.source_folder_id));
+      const formatted = files.map(p => formatClientPhotoItem(p, false, String(g.id), canDownload));
       res.setHeader('ETag', etag);
       return sendJson(res, 200, formatted);
     } catch (err) {
@@ -1324,17 +1699,16 @@ export async function handleRequest(req, res) {
       const cache = getFilesCache();
       const syncMeta = cache[g.result_folder_id] || {};
       const syncedAt = syncMeta.synced_at || '';
-      const etag = `W/"st-r-${crypto.createHash('md5').update(`${g.result_folder_id}|${files.length}|${syncedAt}`).digest('hex')}"`;
+      const etag = `W/"st-r-${crypto.createHash('md5').update(`${g.id}|${g.result_folder_id}|${files.length}|${syncedAt}`).digest('hex')}"`;
 
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, { 'ETag': etag });
         return res.end();
       }
 
-      const formatted = files.map(p => formatClientPhotoItem(p, g.result_folder_id));
+      const formatted = files.map(p => formatClientPhotoItem(p, false, String(g.id), true));
       res.setHeader('ETag', etag);
       return sendJson(res, 200, {
-        folderId: g.result_folder_id,
         files: formatted
       });
     } catch (err) {
@@ -1388,7 +1762,8 @@ export async function handleRequest(req, res) {
       try {
         files = await getFileIndex(target.source_folder_id);
       } catch {}
-      const meta = target.selected_meta || {};
+      const oldMeta = (target.selected_meta && typeof target.selected_meta === 'object' && !Array.isArray(target.selected_meta)) ? target.selected_meta : {};
+      const meta = { ...oldMeta };
       for (const sid of rawIds) {
         const file = files.find(f => f.id === sid);
         if (file && file.name) {
@@ -1453,7 +1828,8 @@ export async function handleRequest(req, res) {
     try {
       files = await getFileIndex(target.source_folder_id);
     } catch {}
-    const meta = target.selected_meta || {};
+    const oldMeta = (target.selected_meta && typeof target.selected_meta === 'object' && !Array.isArray(target.selected_meta)) ? target.selected_meta : {};
+    const meta = { ...oldMeta };
     for (const sid of rawIds) {
       const file = files.find(f => f.id === sid);
       if (file && file.name) {
@@ -1481,17 +1857,48 @@ export async function handleRequest(req, res) {
     });
   }
 
+  // POST /api/editor/login (Issues HttpOnly Admin Session Cookie)
+  if (apiPath === '/editor/login' && method === 'POST') {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit(authFailRateMap, ip, 10, 60000);
+    if (!rl.allowed) {
+      return sendError(res, 429, 'rate_limited', 'Terlalu banyak percobaan masuk yang gagal. Silakan tunggu 1 menit lalu coba lagi.');
+    }
+
+    let body = {};
+    try { body = await readJsonBody(req); } catch {}
+    const passedKey = String(body.key || '').trim();
+    const settings = getSettings();
+    const validKey = (settings.editor_key || DEFAULT_EDITOR_KEY || '').trim();
+
+    if (passedKey && validKey && safeCompare(passedKey, validKey)) {
+      const sessToken = createAdminSessionToken(validKey);
+      res.setHeader('Set-Cookie', buildAdminCookieHeader(req, sessToken, 43200));
+      return sendJson(res, 200, { ok: true });
+    }
+
+    recordRateHit(authFailRateMap, ip, 60000);
+    return sendError(res, 401, 'unauthorized', 'Kunci editor tidak valid atau sudah diganti.');
+  }
+
+  // POST /api/editor/logout (Clears HttpOnly Admin Session Cookie)
+  if (apiPath === '/editor/logout' && method === 'POST') {
+    res.setHeader('Set-Cookie', buildAdminCookieHeader(req, '', 0));
+    return sendJson(res, 200, { ok: true });
+  }
+
   // ----------------------------------------------------
   // EDITOR API ROUTES (ALL REQUIRE AUTHENTICATION)
   // ----------------------------------------------------
   if (apiPath.startsWith('/editor/') || apiPath === '/editor') {
-    const auth = verifyEditor(req, url);
+    const isMutation = method !== 'GET' && method !== 'HEAD';
+    const auth = verifyEditor(req, url, isMutation, baseUrl);
     if (!auth.ok) {
       return sendError(res, auth.status || 401, auth.code || 'unauthorized', auth.error);
     }
   }
 
-  // GET /api/editor/session (Verify Editor Key)
+  // GET /api/editor/session (Verify Editor Key / Session)
   if (apiPath === '/editor/session' && method === 'GET') {
     return sendJson(res, 200, { ok: true });
   }
@@ -1512,6 +1919,9 @@ export async function handleRequest(req, res) {
     const settings = getSettings();
     settings.editor_key = newKey;
     await saveSettings(settings);
+
+    const newSessToken = createAdminSessionToken(newKey);
+    res.setHeader('Set-Cookie', buildAdminCookieHeader(req, newSessToken, 43200));
 
     return sendJson(res, 200, {
       key: newKey,
@@ -1704,6 +2114,7 @@ export async function handleRequest(req, res) {
         source_folder_id: g.source_folder_id,
         result_folder_id: g.result_folder_id || '',
         max_select: category === 'wedding' ? 0 : Number(g.max_select || 0),
+        allow_client_download: resolveAllowClientDownload(g),
         status: g.status,
         selected_count: Number(g.selected_count || (Array.isArray(g.selected_ids) ? g.selected_ids.length : 0)),
         updated_at: g.updated_at || g.created_at,
@@ -1720,11 +2131,14 @@ export async function handleRequest(req, res) {
     try { body = await readJsonBody(req); } catch {}
 
     const title = (body.title || '').trim();
-    const folderId = (body.folder_id || '').trim();
+    const folderId = (body.folder_id || body.source_folder_id || '').trim();
     const resultFolderId = (body.result_folder_id || '').trim();
     const rawCategory = (body.category || '').trim().toLowerCase();
     const category = rawCategory === 'wedding' ? 'wedding' : 'studio';
     const maxSelect = category === 'wedding' ? 0 : Math.max(0, parseInt(body.max_select, 10) || 0);
+    const allowDownload = typeof body.allow_client_download === 'boolean'
+      ? body.allow_client_download
+      : (category === 'wedding');
 
     if (!title) return sendError(res, 400, 'invalid_title', 'Nama klien/galeri wajib diisi');
     if (!/^[A-Za-z0-9_-]{10,}$/.test(folderId)) {
@@ -1735,6 +2149,22 @@ export async function handleRequest(req, res) {
     }
 
     const galleries = getGalleries();
+    if (!body.allow_duplicate_folder && !String(folderId).startsWith('demo')) {
+      const conflict = galleries.find(g =>
+        g.source_folder_id === folderId ||
+        g.result_folder_id === folderId ||
+        (resultFolderId && (g.source_folder_id === resultFolderId || g.result_folder_id === resultFolderId))
+      );
+      if (conflict) {
+        return sendError(
+          res,
+          409,
+          'folder_in_use',
+          `Folder Google Drive ini sudah digunakan oleh galeri "${conflict.title}". Gunakan folder terpisah agar berkas antar klien tidak bercampur.`
+        );
+      }
+    }
+
     const maxId = galleries.reduce((acc, cur) => Math.max(acc, Number(cur.id) || 0), 0);
     const newId = maxId + 1;
     const token = generateRandomToken(32);
@@ -1750,7 +2180,7 @@ export async function handleRequest(req, res) {
       max_select: maxSelect,
       status: 'unstarted',
       selected_ids: [],
-      selected_meta: {},
+      selected_meta: { __allow_dl: allowDownload },
       selected_count: 0,
       note: '',
       created_at: now,
@@ -1770,7 +2200,7 @@ export async function handleRequest(req, res) {
       prefetchThumbs(resultFolderId).catch(() => {});
     }
 
-    return sendJson(res, 200, { ok: true, id: newId, category, link: `${baseUrl}/${category}/client?k=${token}` });
+    return sendJson(res, 200, { ok: true, id: newId, category, allow_client_download: allowDownload, link: `${baseUrl}/${category}/client?k=${token}` });
   }
 
   // Dynamic /api/editor/galleries/:id routes
@@ -1834,7 +2264,7 @@ export async function handleRequest(req, res) {
     if (subAction === 'all-photos' && method === 'GET') {
       try {
         const files = await getFileIndex(gallery.source_folder_id, false);
-        const formatted = files.map(p => formatClientPhotoItem(p, gallery.source_folder_id));
+        const formatted = files.map(p => formatClientPhotoItem(p, false, 'ed', true));
         const selectedIds = Array.isArray(gallery.selected_ids) ? gallery.selected_ids : [];
         const category = gallery.category === 'wedding' ? 'wedding' : 'studio';
         return sendJson(res, 200, {
@@ -1842,6 +2272,7 @@ export async function handleRequest(req, res) {
           category,
           title: gallery.title,
           maxSelect: category === 'wedding' ? 0 : Number(gallery.max_select || 0),
+          allow_client_download: resolveAllowClientDownload(gallery),
           status: gallery.status,
           selectedIds,
           photos: formatted
@@ -1875,13 +2306,15 @@ export async function handleRequest(req, res) {
         files = await getFileIndex(gallery.source_folder_id, false);
       } catch {}
 
+      const oldMeta = (gallery.selected_meta && typeof gallery.selected_meta === 'object' && !Array.isArray(gallery.selected_meta)) ? gallery.selected_meta : {};
       const meta = {};
+      if (typeof oldMeta.__allow_dl === 'boolean') meta.__allow_dl = oldMeta.__allow_dl;
       for (const sid of rawIds) {
         const file = files.find(f => f.id === sid);
         if (file && file.name) {
           meta[sid] = file.name;
-        } else if (gallery.selected_meta && gallery.selected_meta[sid]) {
-          meta[sid] = gallery.selected_meta[sid];
+        } else if (oldMeta[sid]) {
+          meta[sid] = oldMeta[sid];
         }
       }
 
@@ -1920,7 +2353,9 @@ export async function handleRequest(req, res) {
       const survivingIds = currentIds.filter(id => fileMap.has(id));
       const removedCount = currentIds.length - survivingIds.length;
 
-      const meta = gallery.selected_meta || {};
+      const meta = (gallery.selected_meta && typeof gallery.selected_meta === 'object' && !Array.isArray(gallery.selected_meta))
+        ? { ...gallery.selected_meta }
+        : {};
       for (const id of currentIds) {
         if (!fileMap.has(id)) {
           delete meta[id];
@@ -1969,6 +2404,32 @@ export async function handleRequest(req, res) {
       let body = {};
       try { body = await readJsonBody(req); } catch {}
 
+      const nextSourceFolder = body.source_folder_id !== undefined ? (body.source_folder_id || '').trim() : gallery.source_folder_id;
+      const nextResultFolder = body.result_folder_id !== undefined ? (body.result_folder_id || '').trim() : (gallery.result_folder_id || '');
+
+      if (body.source_folder_id !== undefined && !/^[A-Za-z0-9_-]{10,}$/.test(nextSourceFolder)) {
+        return sendError(res, 400, 'invalid_folder', 'ID Folder sumber tidak valid');
+      }
+      if (body.result_folder_id !== undefined && nextResultFolder && !/^[A-Za-z0-9_-]{10,}$/.test(nextResultFolder)) {
+        return sendError(res, 400, 'invalid_result_folder', 'ID Folder hasil edit tidak valid');
+      }
+
+      if (!body.allow_duplicate_folder && !String(nextSourceFolder).startsWith('demo')) {
+        const conflict = galleries.find(g => g.id !== galleryId && (
+          g.source_folder_id === nextSourceFolder ||
+          g.result_folder_id === nextSourceFolder ||
+          (nextResultFolder && (g.source_folder_id === nextResultFolder || g.result_folder_id === nextResultFolder))
+        ));
+        if (conflict) {
+          return sendError(
+            res,
+            409,
+            'folder_in_use',
+            `Folder Google Drive ini sudah digunakan oleh galeri "${conflict.title}". Gunakan folder terpisah agar berkas antar klien tidak bercampur.`
+          );
+        }
+      }
+
       if (body.title !== undefined) {
         gallery.title = (body.title || '').trim();
       }
@@ -1983,30 +2444,26 @@ export async function handleRequest(req, res) {
         gallery.max_select = gallery.category === 'wedding' ? 0 : Math.max(0, parseInt(body.max_select, 10) || 0);
       }
       if (body.result_folder_id !== undefined) {
-        const resFolder = (body.result_folder_id || '').trim();
-        if (resFolder && !/^[A-Za-z0-9_-]{10,}$/.test(resFolder)) {
-          return sendError(res, 400, 'invalid_result_folder', 'ID Folder hasil edit tidak valid');
-        }
-        gallery.result_folder_id = resFolder;
+        gallery.result_folder_id = nextResultFolder;
       }
-      if (body.source_folder_id !== undefined) {
-        const newFolder = (body.source_folder_id || '').trim();
-        if (!/^[A-Za-z0-9_-]{10,}$/.test(newFolder)) {
-          return sendError(res, 400, 'invalid_folder', 'ID Folder sumber tidak valid');
-        }
-        if (newFolder !== gallery.source_folder_id) {
-          gallery.source_folder_id = newFolder;
-          gallery.selected_ids = [];
-          gallery.selected_meta = {};
-          gallery.selected_count = 0;
-          gallery.status = 'draft';
-          getFileIndex(newFolder, true).catch(() => {});
-        }
+      if (body.source_folder_id !== undefined && nextSourceFolder !== gallery.source_folder_id) {
+        const hadAllowDl = gallery.selected_meta && typeof gallery.selected_meta.__allow_dl === 'boolean'
+          ? gallery.selected_meta.__allow_dl
+          : undefined;
+        gallery.source_folder_id = nextSourceFolder;
+        gallery.selected_ids = [];
+        gallery.selected_meta = hadAllowDl !== undefined ? { __allow_dl: hadAllowDl } : {};
+        gallery.selected_count = 0;
+        gallery.status = 'draft';
+        getFileIndex(nextSourceFolder, true).catch(() => {});
+      }
+      if (typeof body.allow_client_download === 'boolean') {
+        setGalleryAllowDownloadMeta(gallery, body.allow_client_download);
       }
 
       gallery.updated_at = getCurrentTimestamp();
       await saveSingleGallery(gallery);
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, allow_client_download: resolveAllowClientDownload(gallery) });
     }
   }
 
